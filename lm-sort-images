@@ -1,0 +1,382 @@
+#!/Users/chris/.bin/.lm-sort-images-venv/bin/python
+"""
+Classify and sort images in the current directory using an LM Studio vision model.
+
+Dependencies are installed in:
+  ~/.bin/.lm-sort-images-venv
+
+Typical use:
+  cd /path/to/images
+  lm-sort-images --dry-run
+  lm-sort-images
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import io
+import json
+import os
+import shutil
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable
+
+import requests
+from PIL import Image, ImageStat, UnidentifiedImageError
+
+
+LM_STUDIO_URL = "http:/127.0.0.1:1234/v1/chat/completions"
+DEFAULT_MODEL = "gemma-4-e4b"
+MAX_SIDE = 512
+JPEG_QUALITY = 82
+MAX_TOKENS = 160
+
+CATEGORIES = {
+    "professional_portrait": "./portraits",
+    "family": "./my library",
+    "adult": "./adult",
+    "live_concerts": "./concerts",
+    "musician_portraits": "./rockbands",
+    "music_instruments": "./msuic_instruments",
+    "combat_sports": "./sports",
+    "landscapes_nature": "./landscapes",
+    "personal_people": "./my_library",
+    "software_screenshots": "./screenshots",
+    "diagrams_charts": "./info_charts",
+    "art": "./art",
+    "stills": "./corrupt",
+    "corrupt": "./stills"
+}
+
+
+IMAGE_EXTENSIONS = {
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".webp",
+    ".bmp",
+    ".gif",
+    ".tif",
+    ".tiff",
+    ".heic",
+    ".heif",
+}
+
+
+@dataclass(frozen=True)
+class Classification:
+    category: str
+    confidence: float
+    reason: str
+
+
+def iter_images(directory: Path, recursive: bool) -> Iterable[Path]:
+    walker = directory.rglob("*") if recursive else directory.iterdir()
+    for path in walker:
+        if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS:
+            yield path
+
+
+def image_is_too_dark(image: Image.Image, threshold: float) -> bool:
+    grayscale = image.convert("L")
+    return float(ImageStat.Stat(grayscale).mean[0]) < threshold
+
+
+def encode_resized_image(path: Path, max_side: int, dark_threshold: float) -> tuple[str, str] | None:
+    try:
+        with Image.open(path) as image:
+            image.load()
+            image = image.convert("RGB")
+
+            if image_is_too_dark(image, dark_threshold):
+                pass
+
+            image.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+            output = io.BytesIO()
+            image.save(output, format="JPEG", quality=JPEG_QUALITY, optimize=True)
+    except (OSError, UnidentifiedImageError) as exc:
+        raise RuntimeError(f"could not open image: {exc}") from exc
+
+    encoded = base64.b64encode(output.getvalue()).decode("ascii")
+    return "image/jpeg", encoded
+
+
+def classify_image(
+    image_b64: str,
+    mime_type: str,
+    *,
+    model: str,
+    endpoint: str,
+    max_tokens: int,
+    timeout: int,
+) -> Classification:
+    prompt = """
+Classify this image into exactly one category based on the strict visual rules below.
+
+Categories:
+
+- adult:
+  Adult-oriented imagery, nudity, pornography, sexually suggestive imagery, lingerie, and fetish imagery.
+
+- live_concerts:
+  Live stage performances, concert crowds, musicians performing on stage with heavy contrast or stadium lighting.
+
+- musician_portraits:
+  Promotional photos, backstage shots, or studio portraits of musical artists and bands (e.g., rock/metal bands, rap artists).
+
+- music_instruments:
+  Photographs where the primary subject is musical gear. Guitars, basses, drum kits, keyboards, amplifiers, effects pedals, and recording equipment.
+
+- combat_sports:
+  Action shots or promotional images for MMA, boxing, or martial arts. Includes visual signatures like the octagon, ring ropes, fight gloves, and athletic gear.
+
+- professional_portrait:
+  High-quality studio headshots, modeling photos, or professional portraits (especially of women) not in a casual or family setting.
+
+- family:
+  Casual photographs of family members, children, or family gatherings in domestic indoor or outdoor settings.
+
+- personal_people:
+  Everyday snapshots or street photography focusing on people that do not fit the strict visual profile of professional portraits or family gatherings.
+
+- landscapes_nature:
+  Organic, non-human environments. Skies, trees, wildlife, landscapes, nature photography, and macro shots of plants.
+
+- software_screenshots:
+  Images of computer or phone screens. Software UIs, desktop captures, mobile apps, web browsers, code editors, and OS windows.
+
+- diagrams_charts:
+  High-contrast, line-and-text-heavy graphics. Flowcharts, architecture diagrams, wireframes, and system infographics.
+
+- art:
+  Album covers, Movie covers, Music Promotional Art, Movie/Music Posters, Non-photographic imagery. Pencil sketches, digital drawings, comic panels, album cover artwork, stylized posters, and computer animations.
+
+- stills:
+  TV/movie stills, streaming thumbnails, anime/cartoon screenshots
+
+- corrupt:
+  Large fragments of pure grey, images that contain fragemented color blacks with no content or missing content
+
+Decision Rules (Evaluate in order):
+1. If the image contains nudity or sexually explicit content, ALWAYS prioritize `adult`.
+2. If the image is a flowchart, architectural drawing, or wireframe, ALWAYS prioritize `diagrams_charts`.
+3. If the image is a software or operating system UI, ALWAYS prioritize `software_screenshots`.
+4. If the image is a digital drawing, painting, sketch, or album cover, ALWAYS prioritize `art`.
+5. If the image features MMA or combat sports, ALWAYS prioritize `combat_sports`.
+6. If the image features musicians performing on a stage, ALWAYS prioritize `live_concerts`.
+7. If the image is an official band photo or artist portrait, ALWAYS prioritize `musician_portraits`.
+8. If the image is musical equipment without a musician holding it, ALWAYS prioritize `music_instruments`.
+9. If the image is a studio headshot or professional modeling photo, ALWAYS prioritize `professional_portrait`.
+10. If the image is a movie still, TV screenshot, meme, ad, or random internet junk, ALWAYS prioritize `trash`.
+11. If the image is a casual household or vacation photo, choose `family`, `personal_people`, or `landscapes_nature` based on the primary subject.
+
+Return ONLY valid JSON in this exact format. Do not include markdown formatting or conversational text:
+{
+  "category": "professional_portrait|family|adult|live_concerts|musician_portraits|music_instruments|combat_sports|landscapes_nature|personal_people|software_screenshots|diagrams_charts|art|trash|skip",
+  "confidence": 0.90,
+  "reason": "brief explanation"
+}
+""".strip()
+
+    payload = {
+        "model": model,
+        "temperature": 0,
+        "max_tokens": max_tokens,
+        "stream": False,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:{mime_type};base64,{image_b64}",
+                        },
+                    },
+                ],
+            }
+        ],
+    }
+
+    response = requests.post(endpoint, json=payload, timeout=timeout)
+    if not response.ok:
+        body = response.text.strip()
+        if len(body) > 1200:
+            body = body[:1200] + "..."
+        raise RuntimeError(
+            f"LM Studio returned HTTP {response.status_code}: {body or response.reason}"
+        )
+    data = response.json()
+    content = data["choices"][0]["message"]["content"].strip()
+
+    parsed = parse_json_object(content)
+    category = str(parsed.get("category", "skip")).strip().lower()
+
+    try:
+        confidence = float(parsed.get("confidence", 0))
+    except (TypeError, ValueError):
+        confidence = 0
+
+    reason = str(parsed.get("reason", "")).strip()
+    return Classification(category=category, confidence=confidence, reason=reason)
+
+
+def parse_json_object(text: str) -> dict:
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start == -1 or end == -1 or end <= start:
+            return {}
+        try:
+            return json.loads(text[start : end + 1])
+        except json.JSONDecodeError:
+            return {}
+
+
+def unique_destination(target_dir: Path, source: Path) -> Path:
+    destination = target_dir / source.name
+    if not destination.exists():
+        return destination
+
+    stem = source.stem
+    suffix = source.suffix
+    for index in range(1, 10_000):
+        candidate = target_dir / f"{stem}_{index}{suffix}"
+        if not candidate.exists():
+            return candidate
+
+    raise RuntimeError(f"could not find unique destination for {source.name}")
+
+
+def required_volume_roots() -> list[Path]:
+    roots: set[Path] = set()
+    for target in CATEGORIES.values():
+        if target is None:
+            continue
+        path = Path(target)
+        if len(path.parts) >= 3 and path.parts[1] == "Volumes":
+            roots.add(Path(path.parts[0], path.parts[1], path.parts[2]))
+    return sorted(roots)
+
+
+def validate_target_volumes() -> bool:
+    missing = [root for root in required_volume_roots() if not root.is_dir()]
+    if not missing:
+        return True
+
+    print("Refusing to move files because these volumes are not mounted:", file=sys.stderr)
+    for root in missing:
+        print(f"  {root}", file=sys.stderr)
+    print("Mount the volumes or run with --dry-run to preview only.", file=sys.stderr)
+    return False
+
+
+def move_image(source: Path, target_dir: Path, dry_run: bool) -> Path:
+    destination = unique_destination(target_dir, source)
+    if not dry_run:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(source), str(destination))
+    return destination
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Classify and sort images in the current directory with LM Studio."
+    )
+    parser.add_argument(
+        "directory",
+        nargs="?",
+        default=".",
+        help="Directory to process. Defaults to the current directory.",
+    )
+    parser.add_argument("--model", default=DEFAULT_MODEL, help=f"LM Studio model name. Default: {DEFAULT_MODEL}")
+    parser.add_argument("--endpoint", default=LM_STUDIO_URL, help=f"LM Studio chat completions URL. Default: {LM_STUDIO_URL}")
+    parser.add_argument("--max-side", type=int, default=MAX_SIDE, help=f"Resize longest image side to this many pixels. Default: {MAX_SIDE}")
+    parser.add_argument("--max-tokens", type=int, default=MAX_TOKENS, help=f"Maximum output tokens per classification. Default: {MAX_TOKENS}")
+    parser.add_argument("--min-confidence", type=float, default=0.55, help="Skip classifications below this confidence. Default: 0.55")
+    parser.add_argument("--dark-threshold", type=float, default=8.0, help="Skip images with average brightness below this value. Default: 8")
+    parser.add_argument("--recursive", action="store_true", help="Process subdirectories recursively.")
+    parser.add_argument("--dry-run", action="store_true", help="Print decisions without moving files.")
+    parser.add_argument("--limit", type=int, default=0, help="Stop after this many images. Default: no limit.")
+    parser.add_argument("--timeout", type=int, default=120, help="HTTP timeout per image in seconds. Default: 120")
+    parser.add_argument("--sleep", type=float, default=0.0, help="Seconds to sleep between model calls. Default: 0")
+    args = parser.parse_args()
+
+    directory = Path(args.directory).expanduser().resolve()
+    if not directory.is_dir():
+        print(f"Not a directory: {directory}", file=sys.stderr)
+        return 2
+
+    if not args.dry_run and not validate_target_volumes():
+        return 2
+
+    processed = moved = skipped = errors = 0
+
+    for path in iter_images(directory, args.recursive):
+        if args.limit and processed >= args.limit:
+            break
+        processed += 1
+
+        try:
+            resized = encode_resized_image(path, args.max_side, args.dark_threshold)
+            if resized is None:
+                skipped += 1
+                print(f"SKIP dark: {path}")
+                continue
+
+            mime_type, image_b64 = resized
+            result = classify_image(
+                image_b64,
+                mime_type,
+                model=args.model,
+                endpoint=args.endpoint,
+                max_tokens=args.max_tokens,
+                timeout=args.timeout,
+            )
+
+            if result.category == "skip" or result.confidence < args.min_confidence:
+                skipped += 1
+                print(
+                    f"SKIP {result.category} {result.confidence:.2f}: {path} "
+                    f"({result.reason})"
+                )
+                continue
+
+            target = CATEGORIES[result.category]
+            if target is None:
+                skipped += 1
+                print(f"SKIP {result.category} {result.confidence:.2f}: {path}")
+                continue
+
+            destination = move_image(path, Path(target), args.dry_run)
+            moved += 1
+            action = "WOULD MOVE" if args.dry_run else "MOVED"
+            print(
+                f"{action} {result.category} {result.confidence:.2f}: "
+                f"{path} -> {destination} ({result.reason})"
+            )
+
+            if args.sleep:
+                time.sleep(args.sleep)
+        except KeyboardInterrupt:
+            print("\nInterrupted.", file=sys.stderr)
+            return 130
+        except Exception as exc:
+            errors += 1
+            print(f"ERROR: {path}: {exc}", file=sys.stderr)
+
+    print(
+        f"Done. processed={processed} moved={moved} skipped={skipped} errors={errors}"
+    )
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
