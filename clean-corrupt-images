@@ -1,0 +1,558 @@
+#!/usr/bin/env python3
+"""
+Move grey-block corrupt images to the Trash.
+
+Scans a directory tree and sends files that fail corruption detection
+to the macOS Trash. Matching XMP sidecars (same stem, .xmp extension)
+are trashed along with the image. Clean files are left untouched.
+
+Examples:
+  clean-corrupt-images -r ~/Pictures/inbox
+  clean-corrupt-images --dry-run -r ~/Pictures/staging
+  clean-corrupt-images --trash-unreadable -r ~/Pictures/staging
+  clean-corrupt-images --no-trash-unreadable -r ~/Pictures/staging
+  clean-corrupt-images --state-file ~/cleanup.state --resume -r ~/Pictures/staging
+  clean-corrupt-images --trash-dir ~/Pictures/_quarantine -r ~/Pictures/staging
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.machinery
+import importlib.util
+import os
+import sys
+import warnings
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from dataclasses import dataclass
+from pathlib import Path
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+from trash_util import configure_trash_dir, move_to_trash
+
+
+_worker_detector = None
+
+
+@dataclass
+class FolderStats:
+    scanned: int = 0
+    checked: int = 0
+    clean: int = 0
+    trashed_corrupt: int = 0
+    trashed_unreadable: int = 0
+    unreadable_kept: int = 0
+    resumed: int = 0
+    errors: int = 0
+
+    @property
+    def trashed(self) -> int:
+        return self.trashed_corrupt + self.trashed_unreadable
+
+
+def load_detector():
+    detector_path = Path(__file__).resolve().parent / "detect-grey-block-corruption"
+    if not detector_path.is_file():
+        raise RuntimeError(f"Detector not found: {detector_path}")
+    loader = importlib.machinery.SourceFileLoader("grey_block_detector", str(detector_path))
+    spec = importlib.util.spec_from_loader("grey_block_detector", loader)
+    if spec is None:
+        raise RuntimeError(f"Could not load detector from {detector_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["grey_block_detector"] = module
+    loader.exec_module(module)
+    return module
+
+
+def _worker_init() -> None:
+    global _worker_detector
+    _worker_detector = load_detector()
+
+
+def _worker_detect(args: tuple[str, float, float]) -> tuple[str, object]:
+    path_str, min_ratio, variance_ratio = args
+    report = _worker_detector.detect_grey_block_corruption(
+        Path(path_str),
+        min_corrupt_ratio=min_ratio,
+        variance_ratio=variance_ratio,
+    )
+    return path_str, report
+
+
+def default_jobs() -> int:
+    return max(1, os.cpu_count() or 4)
+
+
+def load_state(state_path: Path) -> dict[str, str]:
+    processed: dict[str, str] = {}
+    if not state_path.is_file():
+        return processed
+    for line in state_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t", 1)
+        if len(parts) == 2:
+            processed[parts[1]] = parts[0]
+    return processed
+
+
+def append_state(handle, action: str, abs_path: str) -> None:
+    handle.write(f"{action}\t{abs_path}\n")
+    handle.flush()
+
+
+def group_images(target: Path, image_paths: list[Path]) -> list[tuple[str, list[Path]]]:
+    """Group discovered images by first-level folder for progress display."""
+    groups: dict[str, list[Path]] = {}
+    order: list[str] = []
+    for path in sorted(image_paths):
+        try:
+            rel = path.relative_to(target)
+            label = rel.parts[0] if len(rel.parts) > 1 else f"{target.name}/ (root)"
+        except ValueError:
+            label = path.parent.name
+        if label not in groups:
+            groups[label] = []
+            order.append(label)
+        groups[label].append(path)
+    return [(label, groups[label]) for label in order]
+
+
+def sidecar_for_image(path: Path) -> Path:
+    return path.with_suffix(".xmp")
+
+
+def trash_file(
+    path: Path,
+    *,
+    label: str,
+    reason: str,
+    dry_run: bool,
+    verbose: bool,
+    log_lines: list[str],
+) -> None:
+    log_lines.append(f"{label}\t{path}\t{reason}")
+    if dry_run:
+        print(f"would trash {path} ({label}: {reason})", flush=True)
+    else:
+        move_to_trash(path)
+        if verbose:
+            print(f"trashed    {path} ({label})", flush=True)
+
+
+def trash_file_with_sidecar(
+    path: Path,
+    *,
+    label: str,
+    reason: str,
+    dry_run: bool,
+    verbose: bool,
+    log_lines: list[str],
+) -> Path | None:
+    trash_file(
+        path,
+        label=label,
+        reason=reason,
+        dry_run=dry_run,
+        verbose=verbose,
+        log_lines=log_lines,
+    )
+    sidecar = sidecar_for_image(path)
+    if not sidecar.is_file():
+        return None
+    trash_file(
+        sidecar,
+        label=label,
+        reason=f"{reason} (sidecar of {path.name})",
+        dry_run=dry_run,
+        verbose=verbose,
+        log_lines=log_lines,
+    )
+    return sidecar
+
+
+def record_trash_state(state_handle, action: str, path: Path, sidecar: Path | None) -> None:
+    if not state_handle:
+        return
+    append_state(state_handle, action, str(path.resolve()))
+    if sidecar is not None:
+        append_state(state_handle, action, str(sidecar.resolve()))
+
+
+def handle_detection_result(
+    path: Path,
+    *,
+    report,
+    stats: FolderStats,
+    processed: dict[str, str],
+    state_handle,
+    dry_run: bool,
+    verbose: bool,
+    trash_unreadable: bool,
+    log_lines: list[str],
+) -> None:
+    abs_path = str(path.resolve())
+
+    if report.reason.startswith("unreadable:"):
+        reason = report.reason.removeprefix("unreadable: ")
+        if trash_unreadable:
+            try:
+                sidecar = trash_file_with_sidecar(
+                    path,
+                    label="unreadable",
+                    reason=reason,
+                    dry_run=dry_run,
+                    verbose=verbose,
+                    log_lines=log_lines,
+                )
+                stats.trashed_unreadable += 1
+                record_trash_state(state_handle, "unreadable", path, sidecar)
+            except OSError as exc:
+                stats.errors += 1
+                print(f"ERROR trashing {path}: {exc}", file=sys.stderr, flush=True)
+        else:
+            stats.unreadable_kept += 1
+            if verbose:
+                print(f"skip       {path} (unreadable: {reason})", flush=True)
+            if state_handle:
+                append_state(state_handle, "unreadable", abs_path)
+        return
+
+    if report.corrupted:
+        try:
+            sidecar = trash_file_with_sidecar(
+                path,
+                label="corrupt",
+                reason=report.reason,
+                dry_run=dry_run,
+                verbose=verbose,
+                log_lines=log_lines,
+            )
+            stats.trashed_corrupt += 1
+            record_trash_state(state_handle, "corrupt", path, sidecar)
+        except OSError as exc:
+            stats.errors += 1
+            print(f"ERROR trashing {path}: {exc}", file=sys.stderr, flush=True)
+        return
+
+    stats.clean += 1
+    if state_handle:
+        append_state(state_handle, "ok", abs_path)
+    if verbose:
+        print(f"ok         {path}", flush=True)
+
+
+def process_paths(
+    *,
+    detector,
+    image_paths: list[Path],
+    processed: dict[str, str],
+    state_handle,
+    dry_run: bool,
+    verbose: bool,
+    trash_unreadable: bool,
+    min_ratio: float,
+    variance_ratio: float,
+    jobs: int,
+) -> tuple[FolderStats, list[str]]:
+    stats = FolderStats(scanned=len(image_paths))
+    log_lines: list[str] = []
+    pending: list[Path] = []
+
+    for path in image_paths:
+        abs_path = str(path.resolve())
+
+        if abs_path in processed and not path.is_file():
+            stats.resumed += 1
+            action = processed[abs_path]
+            if action == "corrupt":
+                stats.trashed_corrupt += 1
+            elif action == "unreadable":
+                stats.trashed_unreadable += 1
+            elif action == "ok":
+                stats.clean += 1
+            if verbose:
+                print(f"cached {action:10} {path} (already removed)", flush=True)
+            continue
+
+        if abs_path in processed and path.is_file() and verbose:
+            print(f"rescan     {path} (state had {processed[abs_path]})", flush=True)
+
+        pending.append(path)
+
+    stats.checked = len(pending)
+    if not pending:
+        return stats, log_lines
+
+    checked = 0
+
+    def finish(path: Path, report) -> None:
+        nonlocal checked
+        checked += 1
+        handle_detection_result(
+            path,
+            report=report,
+            stats=stats,
+            processed=processed,
+            state_handle=state_handle,
+            dry_run=dry_run,
+            verbose=verbose,
+            trash_unreadable=trash_unreadable,
+            log_lines=log_lines,
+        )
+        if not verbose and checked % 100 == 0:
+            print(f"  checked {checked}/{stats.checked}...", flush=True)
+
+    def handle_detect_exception(path: Path, exc: Exception) -> None:
+        nonlocal checked
+        reason = str(exc)
+        if trash_unreadable:
+            try:
+                sidecar = trash_file_with_sidecar(
+                    path,
+                    label="unreadable",
+                    reason=reason,
+                    dry_run=dry_run,
+                    verbose=verbose,
+                    log_lines=log_lines,
+                )
+                stats.trashed_unreadable += 1
+                record_trash_state(state_handle, "unreadable", path, sidecar)
+            except OSError as trash_exc:
+                stats.errors += 1
+                print(f"ERROR trashing {path}: {trash_exc}", file=sys.stderr, flush=True)
+        else:
+            stats.unreadable_kept += 1
+            if verbose:
+                print(f"skip       {path} (unreadable: {reason})", flush=True)
+            if state_handle:
+                append_state(state_handle, "unreadable", str(path.resolve()))
+        checked += 1
+
+    def run_sequential() -> None:
+        for path in pending:
+            try:
+                report = detector.detect_grey_block_corruption(
+                    path,
+                    min_corrupt_ratio=min_ratio,
+                    variance_ratio=variance_ratio,
+                )
+            except Exception as exc:
+                handle_detect_exception(path, exc)
+                continue
+            finish(path, report)
+
+    if jobs <= 1:
+        run_sequential()
+        return stats, log_lines
+
+    try:
+        pool = ProcessPoolExecutor(max_workers=jobs, initializer=_worker_init)
+    except (PermissionError, OSError) as exc:
+        print(
+            f"Warning: parallel workers unavailable ({exc}); falling back to sequential",
+            file=sys.stderr,
+            flush=True,
+        )
+        run_sequential()
+        return stats, log_lines
+
+    with pool:
+        futures = {
+            pool.submit(_worker_detect, (str(path.resolve()), min_ratio, variance_ratio)): path
+            for path in pending
+        }
+        for future in as_completed(futures):
+            path = futures[future]
+            try:
+                _, report = future.result()
+            except Exception as exc:
+                handle_detect_exception(path, exc)
+                continue
+
+            finish(path, report)
+
+    return stats, log_lines
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Move grey-block corrupt images to the Trash.",
+    )
+    parser.add_argument("target", type=Path, help="Directory to scan and clean")
+    parser.add_argument("-r", "--recursive", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("-n", "--dry-run", action="store_true", help="Show what would be trashed")
+    parser.add_argument("-v", "--verbose", action="store_true", help="Print per-file results")
+    parser.add_argument("--min-ratio", type=float, default=0.10)
+    parser.add_argument("--variance-ratio", type=float, default=8.0)
+    parser.add_argument("--log-corrupt", type=Path, metavar="PATH", help="Append trashed file list to PATH")
+    parser.add_argument(
+        "--trash-unreadable",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Move unreadable/broken files to the Trash (default: true)",
+    )
+    parser.add_argument("--state-file", type=Path, metavar="PATH", help="Checkpoint file for resume")
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--overwrite-state", action="store_true")
+    parser.add_argument(
+        "-j", "--jobs",
+        type=int,
+        default=default_jobs(),
+        metavar="N",
+        help=f"Parallel workers for corruption checks (default: {default_jobs()})",
+    )
+    parser.add_argument(
+        "--trash-dir",
+        type=Path,
+        metavar="DIR",
+        help="Move rejected files to DIR instead of the system Trash (faster on external drives)",
+    )
+    return parser
+
+
+def main() -> int:
+    warnings.filterwarnings("ignore", category=UserWarning, module=r"PIL\..*")
+    warnings.filterwarnings("ignore", message=".*DecompressionBombWarning.*")
+
+    args = build_parser().parse_args()
+    if args.resume and not args.state_file:
+        print("ERROR: --resume requires --state-file", file=sys.stderr)
+        return 2
+    if args.overwrite_state and not args.state_file:
+        print("ERROR: --overwrite-state requires --state-file", file=sys.stderr)
+        return 2
+    if args.jobs < 1:
+        print("ERROR: --jobs must be at least 1", file=sys.stderr)
+        return 2
+
+    target = args.target.resolve()
+    if not target.is_dir():
+        print(f"ERROR: not a directory: {target}", file=sys.stderr)
+        return 2
+
+    if args.trash_dir is not None:
+        trash_path = args.trash_dir.expanduser().resolve()
+        if trash_path.exists() and not trash_path.is_dir():
+            print(f"ERROR: --trash-dir is not a directory: {trash_path}", file=sys.stderr)
+            return 2
+        configure_trash_dir(trash_path)
+
+    detector = load_detector()
+    image_paths = detector.iter_image_paths([target], args.recursive)
+    if not image_paths:
+        print("No image files found.", file=sys.stderr)
+        return 2
+
+    groups = group_images(target, image_paths)
+
+    processed: dict[str, str] = {}
+    state_handle = None
+    if args.state_file:
+        if args.overwrite_state:
+            args.state_file.parent.mkdir(parents=True, exist_ok=True)
+            args.state_file.write_text("", encoding="utf-8")
+        elif args.state_file.exists() and not args.resume:
+            print(
+                f"ERROR: state file exists: {args.state_file} (use --resume or --overwrite-state)",
+                file=sys.stderr,
+            )
+            return 2
+        if args.resume:
+            processed = load_state(args.state_file)
+            print(f"Resuming: {len(processed)} files already processed", flush=True)
+        state_handle = args.state_file.open("a", encoding="utf-8")
+
+    verbose = args.verbose or args.dry_run
+    print(f"Target: {target}", flush=True)
+    if args.dry_run:
+        print("Mode:   dry-run (nothing will be trashed)", flush=True)
+    elif args.trash_dir is not None:
+        print(f"Trash:  {args.trash_dir.expanduser().resolve()} (not system Trash)", flush=True)
+    if not args.trash_unreadable:
+        print("Keeping unreadable/broken files (not trashing)", flush=True)
+    print(
+        f"Discovered {len(image_paths)} image file(s) to check "
+        f"(.jpg/.jpeg, .png, .heic, .tif, raw, etc.; not .xmp sidecars or videos)",
+        flush=True,
+    )
+    print(f"Folders: {len(groups)} group(s), one at a time", flush=True)
+    print(f"Workers: {args.jobs}", flush=True)
+    if args.state_file:
+        print(f"State:  {args.state_file}", flush=True)
+    print(flush=True)
+
+    totals = FolderStats()
+
+    try:
+        for group_index, (label, paths) in enumerate(groups, start=1):
+            print(f"[{group_index}/{len(groups)}] {label}", flush=True)
+            stats, log_lines = process_paths(
+                detector=detector,
+                image_paths=paths,
+                processed=processed,
+                state_handle=state_handle,
+                dry_run=args.dry_run,
+                verbose=verbose,
+                trash_unreadable=args.trash_unreadable,
+                min_ratio=args.min_ratio,
+                variance_ratio=args.variance_ratio,
+                jobs=args.jobs,
+            )
+
+            totals.scanned += stats.scanned
+            totals.checked += stats.checked
+            totals.clean += stats.clean
+            totals.trashed_corrupt += stats.trashed_corrupt
+            totals.trashed_unreadable += stats.trashed_unreadable
+            totals.unreadable_kept += stats.unreadable_kept
+            totals.resumed += stats.resumed
+            totals.errors += stats.errors
+
+            if args.log_corrupt and log_lines:
+                args.log_corrupt.parent.mkdir(parents=True, exist_ok=True)
+                existing = ""
+                if args.log_corrupt.exists():
+                    existing = args.log_corrupt.read_text(encoding="utf-8")
+                body = existing + ("\n" if existing and not existing.endswith("\n") else "") + "\n".join(log_lines)
+                if log_lines:
+                    body += "\n"
+                args.log_corrupt.write_text(body, encoding="utf-8")
+
+            action = "would trash" if args.dry_run else "trashed"
+            print(
+                f"  done: checked {stats.checked}/{stats.scanned}, clean {stats.clean}, "
+                f"{action} {stats.trashed} "
+                f"({stats.trashed_corrupt} corrupt, {stats.trashed_unreadable} unreadable), "
+                f"kept {stats.unreadable_kept} unreadable, errors {stats.errors}",
+                flush=True,
+            )
+            print(flush=True)
+    finally:
+        if state_handle:
+            state_handle.close()
+
+    action = "Would trash" if args.dry_run else "Trashed"
+    print("Total:", flush=True)
+    print(f"  discovered           {totals.scanned}", flush=True)
+    print(f"  checked              {totals.checked}", flush=True)
+    print(f"  clean                {totals.clean}", flush=True)
+    print(f"  {action.lower():20} {totals.trashed} ({totals.trashed_corrupt} corrupt, {totals.trashed_unreadable} unreadable)", flush=True)
+    print(f"  unreadable kept      {totals.unreadable_kept}", flush=True)
+    if totals.resumed:
+        print(f"  resumed     {totals.resumed}", flush=True)
+    if totals.errors:
+        print(f"  errors      {totals.errors}", flush=True)
+    if args.log_corrupt:
+        print(f"  log         {args.log_corrupt}", flush=True)
+
+    if totals.errors:
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

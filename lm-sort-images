@@ -1,4 +1,4 @@
-#!/Users/chris/.bin/.lm-sort-images-venv/bin/python
+#!/usr/bin/env python3
 """
 Classify and sort images in the current directory using an LM Studio vision model.
 
@@ -15,16 +15,20 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import io
 import json
+import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 import requests
 from PIL import Image, ImageStat, UnidentifiedImageError
@@ -34,7 +38,8 @@ LM_STUDIO_URL = "http://127.0.0.1:1234/v1/chat/completions"
 DEFAULT_MODEL = "gemma-4-e4b"
 MAX_SIDE = 512
 JPEG_QUALITY = 82
-MAX_TOKENS = 160
+MAX_TOKENS = 320
+SCRIPT_VERSION = "2026-06-07.3"
 SYSTEM_PROMPT = (
     "You are an image classification assistant. Return only valid JSON matching "
     "the requested schema. Do not use generic, unclear, or catch-all categories."
@@ -42,7 +47,7 @@ SYSTEM_PROMPT = (
 RESPONSE_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["category", "confidence", "reason"],
+    "required": ["category", "confidence", "reason", "metadata"],
     "properties": {
         "category": {
             "type": "string",
@@ -60,29 +65,48 @@ RESPONSE_SCHEMA = {
             "type": "string",
             "description": "Brief visual explanation for the category choice.",
         },
+        "metadata": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["description", "keywords"],
+            "properties": {
+                "description": {
+                    "type": "string",
+                    "description": "One concise sentence describing visible image content.",
+                },
+                "keywords": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Specific searchable keywords, not generic buckets.",
+                },
+            },
+        },
     },
 }
 
 CATEGORIES = {
     "professional_portrait": "./portraits",
-    "family": "./my library",
+    "family": "./family",
     "adult": "./adult",
     "live_concerts": "./concerts",
     "musician_portraits": "./rockbands",
     "music_instruments": "./msuic_instruments",
     "combat_sports": "./sports",
     "landscapes_nature": "./landscapes",
-    "personal_people": "./my_library",
+    "personal_people": "./people",
     "software_screenshots": "./screenshots",
     "diagrams_charts": "./info_charts",
     "art": "./art",
     "stills": "./stills",
     "corrupt": "./corrupt",
+    "no_content": "./corrupt",
+    "duplicate": "./duplicates",
 }
 
 CLASSIFICATIONS_DIR = Path("./classifications")
+DUPLICATE_CATEGORY = "duplicate"
 CATEGORY_SLUG_PATTERN = re.compile(r"[^a-z0-9_]+")
-GENERIC_CATEGORIES = {"trash", "skip", "misc", "other", "unknown"}
+GENERIC_CATEGORIES = {"trash", "skip", "misc", "other", "unknown", "my_library"}
 
 IMAGE_EXTENSIONS = {
     ".jpg",
@@ -103,13 +127,57 @@ class Classification:
     category: str
     confidence: float
     reason: str
+    metadata: dict[str, Any]
+    raw_category: str = ""
+    raw_response: str = ""
 
 
-def iter_images(directory: Path, recursive: bool) -> Iterable[Path]:
-    walker = directory.rglob("*") if recursive else directory.iterdir()
-    for path in walker:
+@dataclass(frozen=True)
+class PreparedImage:
+    mime_type: str
+    image_b64: str
+    brightness: float
+
+
+def path_is_relative_to(path: Path, parent: Path) -> bool:
+    try:
+        path.resolve().relative_to(parent.resolve())
+    except ValueError:
+        return False
+    return True
+
+
+def iter_images(
+    directory: Path,
+    recursive: bool,
+    excluded_roots: Iterable[Path] = (),
+) -> Iterable[Path]:
+    excluded = [root.resolve() for root in excluded_roots if root.exists()]
+    if recursive:
+        for current_dir, dirnames, filenames in os.walk(directory):
+            current_path = Path(current_dir)
+            dirnames[:] = [
+                dirname
+                for dirname in dirnames
+                if not any(path_is_relative_to(current_path / dirname, root) for root in excluded)
+            ]
+            for filename in filenames:
+                path = current_path / filename
+                if path.suffix.lower() in IMAGE_EXTENSIONS:
+                    yield path
+        return
+
+    for path in directory.iterdir():
         if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS:
             yield path
+
+
+def describe_scan(directory: Path, recursive: bool, image_count: int) -> None:
+    scope = "recursively" if recursive else "top-level only"
+    print(f"lm-sort-images {SCRIPT_VERSION}")
+    print(f"Scanning {directory} ({scope}); found {image_count} image(s).")
+    if image_count == 0 and not recursive:
+        print("No top-level images found. If your images are in subfolders, rerun with --recursive.")
 
 
 def image_is_too_dark(image: Image.Image, threshold: float) -> bool:
@@ -117,14 +185,12 @@ def image_is_too_dark(image: Image.Image, threshold: float) -> bool:
     return float(ImageStat.Stat(grayscale).mean[0]) < threshold
 
 
-def encode_resized_image(path: Path, max_side: int, dark_threshold: float) -> tuple[str, str] | None:
+def encode_resized_image(path: Path, max_side: int) -> PreparedImage:
     try:
         with Image.open(path) as image:
             image.load()
             image = image.convert("RGB")
-
-            if image_is_too_dark(image, dark_threshold):
-                pass
+            brightness = float(ImageStat.Stat(image.convert("L")).mean[0])
 
             image.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
             output = io.BytesIO()
@@ -133,7 +199,11 @@ def encode_resized_image(path: Path, max_side: int, dark_threshold: float) -> tu
         raise RuntimeError(f"could not open image: {exc}") from exc
 
     encoded = base64.b64encode(output.getvalue()).decode("ascii")
-    return "image/jpeg", encoded
+    return PreparedImage(
+        mime_type="image/jpeg",
+        image_b64=encoded,
+        brightness=brightness,
+    )
 
 
 def classify_image(
@@ -145,55 +215,124 @@ def classify_image(
     endpoint: str,
     max_tokens: int,
     timeout: int,
+    debug_model_output: bool,
 ) -> Classification:
-    prompt = build_classification_prompt(available_directories)
+    base_prompt = build_classification_prompt(available_directories)
+    retry_prompt = """
 
-    payload = {
-        "model": model,
-        "temperature": 0,
-        "max_tokens": max_tokens,
-        "stream": False,
-        "messages": [
-            {
-                "role": "system",
-                "content": SYSTEM_PROMPT,
+Your previous response used an invalid generic category. You must choose a concrete
+predefined category, an existing folder category, or a specific new snake_case category
+based on the visible image. Do not refuse classification.
+""".rstrip()
+
+    last_result = Classification(
+        category="",
+        confidence=0,
+        reason="Model did not return a usable category.",
+        metadata={},
+    )
+    for attempt in range(2):
+        prompt = base_prompt if attempt == 0 else f"{base_prompt}{retry_prompt}"
+        payload = {
+            "model": model,
+            "temperature": 0,
+            "max_tokens": max_tokens,
+            "stream": False,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "image_classification",
+                    "strict": True,
+                    "schema": RESPONSE_SCHEMA,
+                },
             },
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt},
-                    {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": f"data:{mime_type};base64,{image_b64}",
+            "messages": [
+                {
+                    "role": "system",
+                    "content": SYSTEM_PROMPT,
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": f"data:{mime_type};base64,{image_b64}",
+                            },
                         },
-                    },
-                ],
-            },
-        ],
-    }
+                    ],
+                },
+            ],
+        }
 
-    response = requests.post(endpoint, json=payload, timeout=timeout)
-    if not response.ok:
-        body = response.text.strip()
-        if len(body) > 1200:
-            body = body[:1200] + "..."
-        raise RuntimeError(
-            f"LM Studio returned HTTP {response.status_code}: {body or response.reason}"
+        response = requests.post(endpoint, json=payload, timeout=timeout)
+        if not response.ok:
+            body = response.text.strip()
+            if len(body) > 1200:
+                body = body[:1200] + "..."
+            raise RuntimeError(
+                f"LM Studio returned HTTP {response.status_code}: {body or response.reason}"
+            )
+        data = response.json()
+        message = data["choices"][0].get("message", {})
+        content = extract_message_text(message)
+        raw_response = content or json.dumps(message, sort_keys=True)
+
+        parsed = parse_json_object(content)
+        raw_category = str(parsed.get("category", "")).strip()
+        category = normalize_category(raw_category)
+
+        try:
+            confidence = float(parsed.get("confidence", 0))
+        except (TypeError, ValueError):
+            confidence = 0
+
+        reason = str(parsed.get("reason", "")).strip()
+        metadata = parsed.get("metadata", {})
+        if not isinstance(metadata, dict):
+            metadata = {}
+        last_result = Classification(
+            category=category,
+            confidence=confidence,
+            reason=reason or "Model did not provide a reason.",
+            metadata=metadata,
+            raw_category=raw_category,
+            raw_response=raw_response,
         )
-    data = response.json()
-    content = data["choices"][0]["message"]["content"].strip()
+        if debug_model_output:
+            print(
+                f"MODEL attempt={attempt + 1} raw_category={raw_category!r} "
+                f"normalized={category!r} confidence={confidence:.2f}: {raw_response}"
+            )
+        if category:
+            return last_result
 
-    parsed = parse_json_object(content)
-    category = normalize_category(str(parsed.get("category", "")))
+    return last_result
 
-    try:
-        confidence = float(parsed.get("confidence", 0))
-    except (TypeError, ValueError):
-        confidence = 0
 
-    reason = str(parsed.get("reason", "")).strip()
-    return Classification(category=category, confidence=confidence, reason=reason)
+def extract_message_text(message: dict[str, Any]) -> str:
+    content = message.get("content", "")
+    if isinstance(content, str) and content.strip():
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict):
+                text = item.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+            elif isinstance(item, str):
+                parts.append(item)
+        joined = "\n".join(part for part in parts if part.strip()).strip()
+        if joined:
+            return joined
+
+    for key in ("reasoning_content", "reasoning", "analysis", "tool_calls"):
+        value = message.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
 
 
 def build_classification_prompt(available_directories: dict[str, Path]) -> str:
@@ -250,6 +389,9 @@ Predefined categories:
 - corrupt:
   Large fragments of pure grey, images that contain fragemented color blacks with no content or missing content
 
+- no_content:
+  Blank, nearly all-black, nearly all-white, empty, or content-free images with no usable visible subject. These are stored with corrupt images.
+
 Decision Rules (Evaluate in order):
 1. If the image contains nudity or sexually explicit content, ALWAYS prioritize `adult`.
 2. If the image is a flowchart, architectural drawing, or wireframe, ALWAYS prioritize `diagrams_charts`.
@@ -262,14 +404,20 @@ Decision Rules (Evaluate in order):
 9. If the image is a studio headshot or professional modeling photo, ALWAYS prioritize `professional_portrait`.
 10. If the image is a movie still, TV screenshot, streaming thumbnail, anime/cartoon screenshot, meme, or ad, choose `stills`.
 11. If the image is a casual household or vacation photo, choose `family`, `personal_people`, or `landscapes_nature` based on the primary subject.
-12. If no predefined category fits, choose a concise new snake_case category such as `vehicles`, `food_drink`, or `documents`.
-13. Do not return generic disposal, unclear, or catch-all categories; create a specific descriptive snake_case category instead.
+12. If the image is blank, nearly all black, nearly all white, or has no usable visible subject, choose `no_content`.
+13. If no predefined category fits, choose a concise new snake_case category such as `vehicles`, `food_drink`, or `documents`.
+14. Do not return generic disposal, unclear, or catch-all categories; create a specific descriptive snake_case category instead.
+15. Include searchable metadata. Keywords should describe visible content, objects, people, text, style, and context.
 
 Return ONLY valid JSON in this exact format. Do not include markdown formatting or conversational text:
 {{
-  "category": "professional_portrait|family|adult|live_concerts|musician_portraits|music_instruments|combat_sports|landscapes_nature|personal_people|software_screenshots|diagrams_charts|art|stills|corrupt|new_specific_snake_case_category",
+  "category": "professional_portrait|family|adult|live_concerts|musician_portraits|music_instruments|combat_sports|landscapes_nature|personal_people|software_screenshots|diagrams_charts|art|stills|corrupt|no_content|new_specific_snake_case_category",
   "confidence": 0.90,
-  "reason": "brief explanation"
+  "reason": "brief explanation",
+  "metadata": {{
+    "description": "one concise sentence describing visible content",
+    "keywords": ["specific", "searchable", "terms"]
+  }}
 }}
 """.strip()
 
@@ -297,18 +445,37 @@ def normalize_category(category: str) -> str:
     return normalized
 
 
+def configured_target_names() -> set[str]:
+    return {Path(target).name for target in CATEGORIES.values() if target is not None}
+
+
 def collect_available_directories(directory: Path) -> dict[str, Path]:
     available: dict[str, Path] = {}
     classifications_name = CLASSIFICATIONS_DIR.name
+    predefined_target_names = configured_target_names()
+    collisions: dict[str, list[Path]] = {}
     for child in sorted(directory.iterdir(), key=lambda path: path.name.lower()):
         if not child.is_dir() or child.name.startswith(".") or child.name.startswith("__"):
             continue
         if child.name == classifications_name:
             continue
+        if child.name in predefined_target_names:
+            continue
 
         category = normalize_category(child.name)
         if category:
-            available.setdefault(category, child)
+            if category in available:
+                collisions.setdefault(category, [available[category]]).append(child)
+                continue
+            available[category] = child
+
+    for category, paths in collisions.items():
+        names = ", ".join(f"./{path.name}" for path in paths[1:])
+        print(
+            f"Warning: multiple folders normalize to category `{category}`; "
+            f"using ./{available[category].name} and ignoring {names}.",
+            file=sys.stderr,
+        )
     return available
 
 
@@ -324,15 +491,22 @@ def format_available_directory_prompt(available_directories: dict[str, Path]) ->
     return "\n".join(lines)
 
 
+def configured_target_dir(target: str, base_directory: Path) -> Path:
+    target_path = Path(target)
+    if target_path.is_absolute():
+        return target_path
+    return base_directory / target_path
+
+
 def target_dir_for_category(
-    category: str, available_directories: dict[str, Path]
+    category: str, available_directories: dict[str, Path], base_directory: Path
 ) -> Path | None:
     if category in CATEGORIES:
         target = CATEGORIES[category]
-        return Path(target) if target is not None else None
+        return configured_target_dir(target, base_directory) if target is not None else None
     if category in available_directories:
         return available_directories[category]
-    return CLASSIFICATIONS_DIR / category
+    return base_directory / category
 
 
 def unique_destination(target_dir: Path, source: Path) -> Path:
@@ -343,6 +517,210 @@ def unique_destination(target_dir: Path, source: Path) -> Path:
             return candidate
 
     raise RuntimeError(f"could not find unique destination for {source.name}")
+
+
+def hash_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        for chunk in iter(lambda: file.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def duplicate_classification(duplicate_of: Path) -> Classification:
+    return Classification(
+        category=DUPLICATE_CATEGORY,
+        confidence=1.0,
+        reason=f"Exact SHA-256 duplicate of {duplicate_of}.",
+        metadata={
+            "description": "Exact duplicate image file.",
+            "keywords": ["duplicate", "sha256_match"],
+        },
+    )
+
+
+def duplicate_target_dir(base_directory: Path) -> Path:
+    target = CATEGORIES[DUPLICATE_CATEGORY]
+    return configured_target_dir(target, base_directory)
+
+
+def configured_output_dirs(base_directory: Path) -> set[Path]:
+    roots = {configured_target_dir(target, base_directory) for target in CATEGORIES.values() if target is not None}
+    roots.add(base_directory / CLASSIFICATIONS_DIR)
+    return roots
+
+
+def build_duplicate_index(
+    *,
+    base_directory: Path,
+    available_directories: dict[str, Path],
+    source_paths: Iterable[Path],
+) -> dict[str, dict[str, Any]]:
+    source_set = {path.resolve() for path in source_paths}
+    roots: set[Path] = set()
+
+    for category, target in CATEGORIES.items():
+        if category == DUPLICATE_CATEGORY or target is None:
+            continue
+        roots.add(configured_target_dir(target, base_directory))
+    roots.update(available_directories.values())
+
+    duplicate_index: dict[str, dict[str, Any]] = {}
+    for root in sorted(roots, key=lambda path: str(path)):
+        if not root.is_dir():
+            continue
+        for existing in iter_images(root, recursive=True):
+            if existing.resolve() in source_set:
+                continue
+            try:
+                file_hash = hash_file(existing)
+            except OSError as exc:
+                print(f"Warning: could not hash existing image {existing}: {exc}", file=sys.stderr)
+                continue
+            duplicate_index.setdefault(
+                file_hash,
+                {
+                    "destination": existing,
+                    "target_dir": existing.parent,
+                },
+            )
+    return duplicate_index
+
+
+def sidecar_for_image(path: Path) -> Path:
+    return path.with_suffix(".xmp")
+
+
+def has_lm_sort_sidecar(path: Path) -> bool:
+    sidecar = sidecar_for_image(path)
+    if not sidecar.is_file():
+        return False
+    try:
+        text = sidecar.read_text(encoding="utf-8", errors="ignore")
+    except OSError as exc:
+        print(f"Warning: could not read sidecar {sidecar}: {exc}", file=sys.stderr)
+        return False
+    return "lm-sort-images" in text
+
+
+def add_duplicate_anchor(
+    duplicate_index: dict[str, dict[str, Any]],
+    path: Path,
+) -> None:
+    try:
+        file_hash = hash_file(path)
+    except OSError as exc:
+        print(f"Warning: could not hash existing image {path}: {exc}", file=sys.stderr)
+        return
+    duplicate_index.setdefault(
+        file_hash,
+        {
+            "destination": path,
+            "target_dir": path.parent,
+        },
+    )
+
+
+def display_category(category: str) -> str:
+    return category.replace("_", " ").strip().title()
+
+
+def metadata_description(classification: Classification) -> str:
+    description = classification.metadata.get("description")
+    if isinstance(description, str) and description.strip():
+        return description.strip()
+    return classification.reason
+
+
+def metadata_keywords(classification: Classification, original_path: Path) -> list[str]:
+    raw_keywords = classification.metadata.get("keywords", [])
+    keywords: list[str] = [classification.category, display_category(classification.category)]
+
+    if isinstance(raw_keywords, list):
+        for keyword in raw_keywords:
+            if isinstance(keyword, str):
+                keywords.append(keyword)
+
+    keywords.extend(
+        [
+            original_path.suffix.lower().lstrip("."),
+            f"lm-sort-images:{classification.category}",
+        ]
+    )
+
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for keyword in keywords:
+        normalized = " ".join(keyword.replace("_", " ").split())
+        key = normalized.casefold()
+        if normalized and key not in seen:
+            seen.add(key)
+            cleaned.append(normalized)
+    return cleaned
+
+
+def run_exiftool(args: list[str]) -> None:
+    exiftool = shutil.which("exiftool")
+    if not exiftool:
+        raise RuntimeError("exiftool is required to write XMP sidecars")
+
+    result = subprocess.run(
+        [exiftool, *args],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if result.returncode != 0:
+        details = (result.stderr or result.stdout).strip()
+        raise RuntimeError(f"exiftool failed: {details}")
+
+
+def write_xmp_sidecar(
+    *,
+    destination: Path,
+    original_path: Path,
+    file_hash: str,
+    classification: Classification,
+    duplicate_of: Path | None,
+    dry_run: bool,
+) -> Path:
+    sidecar = destination.with_suffix(".xmp")
+    if dry_run:
+        return sidecar
+
+    category = display_category(classification.category)
+    description = metadata_description(classification)
+    keywords = metadata_keywords(classification, original_path)
+    instructions = (
+        f"{classification.reason} Confidence: {classification.confidence:.2f}. "
+        f"SHA-256: {file_hash}."
+    )
+    if duplicate_of:
+        instructions = f"{instructions} Duplicate of: {duplicate_of}."
+
+    args = [
+        "-o",
+        str(sidecar),
+        f"-XMP-dc:Title={original_path.stem}",
+        f"-XMP-dc:Description={description}",
+        f"-XMP-dc:Source={original_path}",
+        f"-XMP-dc:Identifier=sha256:{file_hash}",
+        f"-XMP-xmp:Label={category}",
+        f"-XMP-xmp:CreatorTool=lm-sort-images {SCRIPT_VERSION}",
+        f"-XMP-xmp:MetadataDate={datetime.now(timezone.utc).isoformat()}",
+        f"-XMP-photoshop:Instructions={instructions}",
+        f"-XMP-lr:HierarchicalSubject={category}",
+    ]
+    if duplicate_of:
+        args.append(f"-XMP-dc:Relation=duplicate_of:{duplicate_of}")
+    for keyword in keywords:
+        args.append(f"-XMP-dc:Subject={keyword}")
+        args.append(f"-XMP-lr:HierarchicalSubject={category}|{keyword}")
+
+    args.append(str(destination))
+    run_exiftool(args)
+    return sidecar
 
 
 def required_volume_roots() -> list[Path]:
@@ -368,6 +746,17 @@ def validate_target_volumes() -> bool:
     return False
 
 
+def validate_lm_studio_endpoint(endpoint: str) -> bool:
+    try:
+        requests.get(endpoint, timeout=2)
+    except requests.RequestException as exc:
+        print(f"Cannot reach LM Studio endpoint: {endpoint}", file=sys.stderr)
+        print(f"  {exc}", file=sys.stderr)
+        print("Start LM Studio's local server or pass --endpoint with the correct URL.", file=sys.stderr)
+        return False
+    return True
+
+
 def move_image(source: Path, target_dir: Path, dry_run: bool) -> Path:
     destination = unique_destination(target_dir, source)
     if not dry_run:
@@ -388,6 +777,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Classify and sort images in the current directory with LM Studio."
     )
+    parser.add_argument("--version", action="version", version=f"lm-sort-images {SCRIPT_VERSION}")
     parser.add_argument(
         "directory",
         nargs="?",
@@ -398,13 +788,14 @@ def main() -> int:
     parser.add_argument("--endpoint", default=LM_STUDIO_URL, help=f"LM Studio chat completions URL. Default: {LM_STUDIO_URL}")
     parser.add_argument("--max-side", type=int, default=MAX_SIDE, help=f"Resize longest image side to this many pixels. Default: {MAX_SIDE}")
     parser.add_argument("--max-tokens", type=int, default=MAX_TOKENS, help=f"Maximum output tokens per classification. Default: {MAX_TOKENS}")
-    parser.add_argument("--min-confidence", type=float, default=0.55, help="Skip classifications below this confidence. Default: 0.55")
+    parser.add_argument("--min-confidence", type=float, default=0.0, help="Skip classifications below this confidence. Default: 0")
     parser.add_argument("--dark-threshold", type=float, default=8.0, help="Skip images with average brightness below this value. Default: 8")
     parser.add_argument("--recursive", action="store_true", help="Process subdirectories recursively.")
     parser.add_argument("--dry-run", action="store_true", help="Print decisions without moving files.")
     parser.add_argument("--limit", type=int, default=0, help="Stop after this many images. Default: no limit.")
     parser.add_argument("--timeout", type=int, default=120, help="HTTP timeout per image in seconds. Default: 120")
     parser.add_argument("--sleep", type=float, default=0.0, help="Seconds to sleep between model calls. Default: 0")
+    parser.add_argument("--debug-model-output", action="store_true", help="Print raw model responses and parsed categories.")
     parser.add_argument(
         "--print-lm-studio-settings",
         action="store_true",
@@ -425,51 +816,134 @@ def main() -> int:
     if not args.dry_run and not validate_target_volumes():
         return 2
 
-    processed = moved = skipped = errors = 0
+    output_dirs = configured_output_dirs(directory)
+    scan_excluded_roots = output_dirs if args.recursive else set()
+    image_paths = list(iter_images(directory, args.recursive, excluded_roots=scan_excluded_roots))
+    sidecar_state = {path: has_lm_sort_sidecar(path) for path in image_paths}
+    already_processed_paths = [path for path, processed in sidecar_state.items() if processed]
+    processable_paths = [path for path in image_paths if not sidecar_state[path]]
+    duplicate_index = build_duplicate_index(
+        base_directory=directory,
+        available_directories=available_directories,
+        source_paths=processable_paths,
+    )
+    for path in already_processed_paths:
+        add_duplicate_anchor(duplicate_index, path)
 
-    for path in iter_images(directory, args.recursive):
+    describe_scan(directory, args.recursive, len(processable_paths))
+    if args.recursive:
+        existing_output_dirs = sorted(path for path in scan_excluded_roots if path.is_dir())
+        if existing_output_dirs:
+            formatted = ", ".join(str(path) for path in existing_output_dirs)
+            print(f"Skipping managed output folder(s): {formatted}")
+    if already_processed_paths:
+        print(
+            f"Skipping {len(already_processed_paths)} already-processed image(s) "
+            "with lm-sort-images sidecars."
+        )
+    if duplicate_index:
+        print(f"Loaded {len(duplicate_index)} existing image hash(es) for duplicate checks.")
+    endpoint_checked = False
+    processed = moved = skipped = duplicates = errors = 0
+    already_processed = len(already_processed_paths)
+
+    for path in processable_paths:
         if args.limit and processed >= args.limit:
             break
         processed += 1
 
         try:
-            resized = encode_resized_image(path, args.max_side, args.dark_threshold)
-            if resized is None:
-                skipped += 1
-                print(f"SKIP dark: {path}")
+            file_hash = hash_file(path)
+            prepared = encode_resized_image(path, args.max_side)
+            duplicate = duplicate_index.get(file_hash)
+            duplicate_of = None
+
+            if duplicate:
+                duplicate_of = duplicate["destination"]
+                result = duplicate_classification(duplicate_of)
+                target_dir = duplicate_target_dir(directory)
+                duplicates += 1
+            elif prepared.brightness < args.dark_threshold:
+                result = Classification(
+                    category="no_content",
+                    confidence=1.0,
+                    reason="Image is below the brightness threshold and has no usable visible content.",
+                    metadata={
+                        "description": "Nearly all-black or content-free image.",
+                        "keywords": ["no_content", "blank", "dark", "corrupt"],
+                    },
+                )
+                target_dir = target_dir_for_category(
+                    result.category, available_directories, directory
+                )
+            else:
+                if not endpoint_checked:
+                    if not validate_lm_studio_endpoint(args.endpoint):
+                        return 2
+                    endpoint_checked = True
+                result = classify_image(
+                    prepared.image_b64,
+                    prepared.mime_type,
+                    available_directories=available_directories,
+                    model=args.model,
+                    endpoint=args.endpoint,
+                    max_tokens=args.max_tokens,
+                    timeout=args.timeout,
+                    debug_model_output=args.debug_model_output,
+                )
+
+                target_dir = target_dir_for_category(
+                    result.category, available_directories, directory
+                )
+
+            if not result.category:
+                errors += 1
+                raw_detail = f" raw_category={result.raw_category!r}" if result.raw_category else ""
+                print(
+                    f"ERROR invalid model category: {path} "
+                    f"({result.reason}){raw_detail}",
+                    file=sys.stderr,
+                )
+                if result.raw_response:
+                    print(f"  raw response: {result.raw_response}", file=sys.stderr)
                 continue
 
-            mime_type, image_b64 = resized
-            result = classify_image(
-                image_b64,
-                mime_type,
-                available_directories=available_directories,
-                model=args.model,
-                endpoint=args.endpoint,
-                max_tokens=args.max_tokens,
-                timeout=args.timeout,
-            )
-
-            if not result.category or result.confidence < args.min_confidence:
+            if result.confidence < args.min_confidence:
                 skipped += 1
+                raw_detail = f" raw_category={result.raw_category!r}" if result.raw_category else ""
                 print(
                     f"SKIP {result.category} {result.confidence:.2f}: {path} "
-                    f"({result.reason})"
+                    f"({result.reason}){raw_detail}"
                 )
                 continue
 
-            target_dir = target_dir_for_category(result.category, available_directories)
             if target_dir is None:
                 skipped += 1
                 print(f"SKIP {result.category} {result.confidence:.2f}: {path}")
                 continue
 
             destination = move_image(path, target_dir, args.dry_run)
+            sidecar = write_xmp_sidecar(
+                destination=destination,
+                original_path=path,
+                file_hash=file_hash,
+                classification=result,
+                duplicate_of=duplicate_of,
+                dry_run=args.dry_run,
+            )
             moved += 1
+            if not duplicate:
+                duplicate_index[file_hash] = {
+                    "target_dir": target_dir,
+                    "destination": destination,
+                }
+                if result.category not in CATEGORIES:
+                    available_directories.setdefault(result.category, target_dir)
             action = "WOULD MOVE" if args.dry_run else "MOVED"
+            duplicate_detail = f" duplicate_of={duplicate_of}" if duplicate_of else ""
             print(
                 f"{action} {result.category} {result.confidence:.2f}: "
-                f"{path} -> {destination} ({result.reason})"
+                f"{path} -> {destination} sidecar={sidecar}{duplicate_detail} ({result.reason})"
             )
 
             if args.sleep:
@@ -482,7 +956,8 @@ def main() -> int:
             print(f"ERROR: {path}: {exc}", file=sys.stderr)
 
     print(
-        f"Done. processed={processed} moved={moved} skipped={skipped} errors={errors}"
+        f"Done. processed={processed} moved={moved} skipped={skipped} "
+        f"already_processed={already_processed} duplicates={duplicates} errors={errors}"
     )
     return 1 if errors else 0
 

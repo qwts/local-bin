@@ -1,0 +1,430 @@
+#!/usr/bin/env python3
+"""
+Rsync images that pass the grey-block corruption check.
+
+When recursing, each immediate subfolder is scanned and rsynced before
+moving on to the next one (e.g. jpg/, then heic/, then nef/).
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.machinery
+import importlib.util
+import os
+import subprocess
+import sys
+import tempfile
+import warnings
+from dataclasses import dataclass
+from pathlib import Path
+
+
+@dataclass(frozen=True)
+class WorkUnit:
+    path: Path
+    recursive: bool
+    label: str
+
+
+@dataclass
+class FolderStats:
+    scanned: int = 0
+    synced: int = 0
+    skipped_corrupt: int = 0
+    skipped_unreadable: int = 0
+    skipped_error: int = 0
+    resumed: int = 0
+
+
+def load_detector():
+    detector_path = Path(__file__).resolve().parent / "detect-grey-block-corruption"
+    if not detector_path.is_file():
+        raise RuntimeError(f"Detector not found: {detector_path}")
+    loader = importlib.machinery.SourceFileLoader("grey_block_detector", str(detector_path))
+    spec = importlib.util.spec_from_loader("grey_block_detector", loader)
+    if spec is None:
+        raise RuntimeError(f"Could not load detector from {detector_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["grey_block_detector"] = module
+    loader.exec_module(module)
+    return module
+
+
+def is_clean(report) -> bool:
+    return not report.corrupted and not report.reason.startswith("unreadable:")
+
+
+def skip_reason(report) -> str:
+    if report.reason.startswith("unreadable:"):
+        return report.reason.removeprefix("unreadable: ")
+    if report.corrupted:
+        return report.reason
+    return report.reason
+
+
+def relative_path(path: Path, root: Path) -> str:
+    return path.resolve().relative_to(root.resolve()).as_posix()
+
+
+def classify_report(report) -> tuple[str, str]:
+    if is_clean(report):
+        return "sync", ""
+    if report.reason.startswith("unreadable:"):
+        return "unreadable", skip_reason(report)
+    return "corrupt", skip_reason(report)
+
+
+def load_state(state_path: Path) -> dict[str, tuple[str, str, str | None]]:
+    processed: dict[str, tuple[str, str, str | None]] = {}
+    if not state_path.is_file():
+        return processed
+
+    for line in state_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        if parts[0] == "sync":
+            processed[parts[1]] = ("sync", parts[1], None)
+        elif parts[0] == "skip" and len(parts) >= 4:
+            processed[parts[2]] = ("skip", parts[1], parts[3])
+    return processed
+
+
+def append_state(handle, action: str, abs_path: str, label: str | None = None, reason: str | None = None) -> None:
+    if action == "sync":
+        handle.write(f"sync\t{abs_path}\n")
+    else:
+        handle.write(f"skip\t{label}\t{abs_path}\t{reason or ''}\n")
+    handle.flush()
+
+
+def apply_cached_result(
+    abs_path: str,
+    cached: tuple[str, str, str | None],
+    *,
+    sync_root: Path,
+    clean_paths: list[str],
+) -> str:
+    action, label, _reason = cached
+    if action == "sync":
+        clean_paths.append(relative_path(Path(abs_path), sync_root))
+        return "sync"
+    return label
+
+
+def resolve_sources_and_dest(paths: list[Path]) -> tuple[list[Path], Path, Path]:
+    if len(paths) < 2:
+        raise ValueError("need at least one source directory and a destination")
+
+    dest = paths[-1].resolve()
+    sources = [path.resolve() for path in paths[:-1]]
+
+    for source in sources:
+        if not source.is_dir():
+            raise ValueError(f"source is not a directory: {source}")
+
+    if len(sources) == 1:
+        sync_root = sources[0]
+    else:
+        sync_root = Path(os.path.commonpath(sources))
+        if sync_root == Path(sync_root.anchor):
+            names = ", ".join(source.name for source in sources)
+            raise ValueError(
+                "sources do not share a common parent directory; "
+                f"pass their parent instead of: {names}"
+            )
+
+    return sources, dest, sync_root
+
+
+def iter_work_units(sources: list[Path], recursive: bool, image_suffixes: set[str]) -> list[WorkUnit]:
+    units: list[WorkUnit] = []
+
+    for source in sources:
+        if not recursive:
+            units.append(WorkUnit(source, False, str(source)))
+            continue
+
+        try:
+            entries = list(source.iterdir())
+        except OSError:
+            units.append(WorkUnit(source, True, str(source)))
+            continue
+
+        subdirs = sorted(path for path in entries if path.is_dir())
+        has_top_level_images = any(
+            path.is_file() and path.suffix.lower() in image_suffixes for path in entries
+        )
+
+        if subdirs:
+            if has_top_level_images:
+                units.append(WorkUnit(source, False, f"{source.name}/ (root files only)"))
+            for subdir in subdirs:
+                try:
+                    label = str(subdir.relative_to(source))
+                except ValueError:
+                    label = subdir.name
+                units.append(WorkUnit(subdir, True, label))
+        else:
+            units.append(WorkUnit(source, True, source.name))
+
+    return units
+
+
+def scan_unit(
+    *,
+    detector,
+    unit: WorkUnit,
+    sync_root: Path,
+    processed: dict[str, tuple[str, str, str | None]],
+    state_handle,
+    verbose: bool,
+    min_ratio: float,
+    variance_ratio: float,
+) -> tuple[list[str], FolderStats, list[str]]:
+    image_paths = detector.iter_image_paths([unit.path], unit.recursive)
+    stats = FolderStats(scanned=len(image_paths))
+    clean_paths: list[str] = []
+    skipped_lines: list[str] = []
+
+    for index, path in enumerate(image_paths, start=1):
+        abs_path = str(path.resolve())
+
+        if abs_path in processed:
+            label = apply_cached_result(abs_path, processed[abs_path], sync_root=sync_root, clean_paths=clean_paths)
+            stats.resumed += 1
+            if label == "sync":
+                stats.synced += 1
+                if verbose:
+                    print(f"sync  {path} (cached)", flush=True)
+            elif label == "corrupt":
+                stats.skipped_corrupt += 1
+                if verbose:
+                    print(f"skip  {path} (cached corrupt)", flush=True)
+            elif label == "unreadable":
+                stats.skipped_unreadable += 1
+                if verbose:
+                    print(f"skip  {path} (cached unreadable)", flush=True)
+            else:
+                stats.skipped_error += 1
+            continue
+
+        try:
+            report = detector.detect_grey_block_corruption(
+                path,
+                min_corrupt_ratio=min_ratio,
+                variance_ratio=variance_ratio,
+            )
+        except Exception as exc:
+            report = detector.CorruptionReport(
+                path=abs_path,
+                corrupted=False,
+                boundary_y=None,
+                corrupt_height=0,
+                corrupt_ratio=0.0,
+                good_variance=0.0,
+                corrupt_variance=0.0,
+                corrupt_grey=None,
+                reason=f"unreadable: {exc}",
+            )
+
+        label, reason = classify_report(report)
+        if label == "sync":
+            clean_paths.append(relative_path(path, sync_root))
+            stats.synced += 1
+            if state_handle:
+                append_state(state_handle, "sync", abs_path)
+            if verbose:
+                print(f"sync  {path}", flush=True)
+        else:
+            if label == "unreadable":
+                stats.skipped_unreadable += 1
+            else:
+                stats.skipped_corrupt += 1
+            skipped_lines.append(f"{label}\t{path}\t{reason}")
+            if state_handle:
+                append_state(state_handle, "skip", abs_path, label, reason)
+            if verbose:
+                print(f"skip  {path} ({label}: {reason})", flush=True)
+
+        if not verbose and index % 100 == 0:
+            print(f"  scanned {index}/{stats.scanned}...", flush=True)
+
+    return clean_paths, stats, skipped_lines
+
+
+def rsync_clean_paths(
+    clean_paths: list[str],
+    *,
+    sync_root: Path,
+    dest: Path,
+    dry_run: bool,
+) -> int:
+    dest.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False, suffix=".list") as handle:
+        files_from = Path(handle.name)
+        handle.write("\n".join(clean_paths))
+        handle.write("\n")
+
+    rsync_cmd = ["rsync", "-a", f"--files-from={files_from}", f"{sync_root}/", f"{dest}/"]
+    if dry_run:
+        rsync_cmd.insert(1, "-n")
+        rsync_cmd.insert(2, "-v")
+
+    try:
+        return subprocess.run(rsync_cmd, check=False).returncode
+    finally:
+        files_from.unlink(missing_ok=True)
+
+
+def append_skipped_log(log_path: Path, skipped_lines: list[str], resume: bool) -> None:
+    if not skipped_lines:
+        return
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    if resume and log_path.exists():
+        existing = log_path.read_text(encoding="utf-8")
+        body = existing + ("\n" if existing and not existing.endswith("\n") else "") + "\n".join(skipped_lines) + "\n"
+        log_path.write_text(body, encoding="utf-8")
+    else:
+        log_path.write_text("\n".join(skipped_lines) + "\n", encoding="utf-8")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Rsync images that are not grey-block corrupt or unreadable.",
+    )
+    parser.add_argument("paths", nargs="+", type=Path, help="Source director(y/ies), then destination")
+    parser.add_argument("-r", "--recursive", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("-n", "--dry-run", action="store_true")
+    parser.add_argument("-v", "--verbose", action="store_true")
+    parser.add_argument("--min-ratio", type=float, default=0.10)
+    parser.add_argument("--variance-ratio", type=float, default=8.0)
+    parser.add_argument("--log-skipped", type=Path, metavar="PATH")
+    parser.add_argument("--state-file", type=Path, metavar="PATH")
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--overwrite-state", action="store_true")
+    return parser
+
+
+def main() -> int:
+    warnings.filterwarnings("ignore", category=UserWarning, module=r"PIL\..*")
+    warnings.filterwarnings("ignore", message=".*DecompressionBombWarning.*")
+
+    args = build_parser().parse_args()
+    if args.resume and not args.state_file:
+        print("ERROR: --resume requires --state-file", file=sys.stderr)
+        return 2
+    if args.overwrite_state and not args.state_file:
+        print("ERROR: --overwrite-state requires --state-file", file=sys.stderr)
+        return 2
+
+    detector = load_detector()
+    try:
+        sources, dest, sync_root = resolve_sources_and_dest(args.paths)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    work_units = iter_work_units(sources, args.recursive, detector.IMAGE_SUFFIXES)
+    processed: dict[str, tuple[str, str, str | None]] = {}
+    state_handle = None
+
+    if args.state_file:
+        if args.overwrite_state:
+            args.state_file.parent.mkdir(parents=True, exist_ok=True)
+            args.state_file.write_text("", encoding="utf-8")
+        elif args.state_file.exists() and not args.resume:
+            print(f"ERROR: state file exists: {args.state_file} (use --resume or --overwrite-state)", file=sys.stderr)
+            return 2
+        if args.resume:
+            processed = load_state(args.state_file)
+            print(f"Resuming: {len(processed)} files already in state", flush=True)
+        state_handle = args.state_file.open("a", encoding="utf-8")
+
+    verbose = args.verbose or args.dry_run
+    print(f"Source: {sync_root}", flush=True)
+    print(f"Dest:   {dest}", flush=True)
+    print(f"Processing {len(work_units)} folder(s), one at a time", flush=True)
+    if args.state_file:
+        print(f"State:  {args.state_file}", flush=True)
+    print(flush=True)
+
+    totals = FolderStats()
+    total_rsynced = 0
+    rsync_failures = 0
+    folders_with_images = 0
+
+    try:
+        for unit_index, unit in enumerate(work_units, start=1):
+            print(f"[{unit_index}/{len(work_units)}] {unit.label}", flush=True)
+
+            clean_paths, stats, skipped_lines = scan_unit(
+                detector=detector,
+                unit=unit,
+                sync_root=sync_root,
+                processed=processed,
+                state_handle=state_handle,
+                verbose=verbose,
+                min_ratio=args.min_ratio,
+                variance_ratio=args.variance_ratio,
+            )
+
+            if stats.scanned == 0:
+                print("  no supported images, skipping", flush=True)
+                print(flush=True)
+                continue
+
+            folders_with_images += 1
+            totals.scanned += stats.scanned
+            totals.synced += stats.synced
+            totals.skipped_corrupt += stats.skipped_corrupt
+            totals.skipped_unreadable += stats.skipped_unreadable
+            totals.skipped_error += stats.skipped_error
+            totals.resumed += stats.resumed
+
+            if args.log_skipped and skipped_lines:
+                append_skipped_log(args.log_skipped, skipped_lines, args.resume)
+
+            if clean_paths:
+                action = "would rsync" if args.dry_run else "rsyncing"
+                print(f"  {action} {len(clean_paths)} file(s)...", flush=True)
+                rc = rsync_clean_paths(clean_paths, sync_root=sync_root, dest=dest, dry_run=args.dry_run)
+                if rc != 0:
+                    rsync_failures += 1
+                    print(f"  rsync failed (exit {rc})", file=sys.stderr, flush=True)
+                else:
+                    total_rsynced += len(clean_paths)
+
+            skipped = stats.skipped_corrupt + stats.skipped_unreadable + stats.skipped_error
+            print(
+                f"  done: scanned {stats.scanned}, synced {len(clean_paths)}, skipped {skipped}",
+                flush=True,
+            )
+            print(flush=True)
+    finally:
+        if state_handle:
+            state_handle.close()
+
+    if folders_with_images == 0:
+        print("No image files found.", file=sys.stderr)
+        return 2
+
+    skipped_total = totals.skipped_corrupt + totals.skipped_unreadable + totals.skipped_error
+    print("Total:", flush=True)
+    print(f"  scanned {totals.scanned}, synced {total_rsynced}, skipped {skipped_total}", flush=True)
+    if totals.resumed:
+        print(f"  resumed  {totals.resumed}", flush=True)
+
+    if rsync_failures:
+        return 2
+    if total_rsynced == 0:
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

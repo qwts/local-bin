@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""
+Remove sidecar files that no longer have a related image or video.
+
+Scans a directory tree for XMP sidecars (stem.xmp) and optional lm-sort-images
+JSON sidecars (stem.lm-sort-images.json). When no media file with the same stem
+exists in the same folder, the orphan sidecar is moved to the Trash.
+
+Examples:
+  clean-orphan-sidecars --dry-run ~/Pictures
+  clean-orphan-sidecars -r ~/Pictures/diskdrill-clean
+  clean-orphan-sidecars --delete ~/Downloads/staging
+  clean-orphan-sidecars --trash-dir ~/Pictures/_quarantine -r ~/Pictures
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+from trash_util import configure_trash_dir, move_to_trash
+
+SCRIPT_VERSION = "1.0.0"
+
+IMAGE_EXTENSIONS: frozenset[str] = frozenset({
+    ".jpg", ".jpeg", ".jpe", ".jfif", ".mpo",
+    ".png", ".webp", ".bmp", ".gif",
+    ".tif", ".tiff", ".heic", ".heif", ".hif", ".avif",
+})
+
+RAW_EXTENSIONS: frozenset[str] = frozenset({
+    ".nef", ".arw", ".dng", ".cr2", ".cr3", ".raf",
+    ".rw2", ".pef", ".orf", ".sr2", ".srf", ".nrw",
+    ".dcr", ".kdc", ".mrw", ".ptx", ".raw", ".3fr",
+    ".fff", ".iiq", ".mef", ".mos", ".erf",
+})
+
+VIDEO_EXTENSIONS: frozenset[str] = frozenset({
+    ".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm",
+    ".wmv", ".flv", ".mts", ".m2ts", ".3gp", ".ogv",
+})
+
+MEDIA_EXTENSIONS = IMAGE_EXTENSIONS | RAW_EXTENSIONS | VIDEO_EXTENSIONS
+
+JSON_SIDECAR_SUFFIX = ".lm-sort-images.json"
+
+
+@dataclass
+class Stats:
+    scanned: int = 0
+    kept: int = 0
+    removed: int = 0
+    errors: int = 0
+
+
+def is_sidecar(path: Path, *, include_json: bool) -> bool:
+    name = path.name
+    if name.endswith(JSON_SIDECAR_SUFFIX):
+        return include_json
+    return path.suffix.lower() == ".xmp"
+
+
+def stem_for_sidecar(path: Path) -> str:
+    name = path.name
+    if name.endswith(JSON_SIDECAR_SUFFIX):
+        return name[: -len(JSON_SIDECAR_SUFFIX)]
+    return path.stem
+
+
+def has_related_media(directory: Path, stem: str) -> bool:
+    stem_key = stem.casefold()
+    for candidate in directory.iterdir():
+        if not candidate.is_file():
+            continue
+        if candidate.suffix.lower() not in MEDIA_EXTENSIONS:
+            continue
+        if candidate.stem.casefold() == stem_key:
+            return True
+    return False
+
+
+def iter_sidecars(target: Path, recursive: bool, *, include_json: bool) -> list[Path]:
+    found: list[Path] = []
+    if recursive:
+        for current_dir, _, filenames in os.walk(target):
+            current_path = Path(current_dir)
+            for filename in filenames:
+                path = current_path / filename
+                if is_sidecar(path, include_json=include_json):
+                    found.append(path)
+        return sorted(found)
+
+    for path in target.iterdir():
+        if path.is_file() and is_sidecar(path, include_json=include_json):
+            found.append(path)
+    return sorted(found)
+
+
+def remove_sidecar(path: Path, *, delete: bool, dry_run: bool) -> None:
+    if dry_run:
+        return
+    if delete:
+        path.unlink()
+        return
+    move_to_trash(path)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Remove sidecar files that no longer have a related image or video.",
+    )
+    parser.add_argument("target", type=Path, help="Directory to scan")
+    parser.add_argument(
+        "-r", "--recursive",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Scan subdirectories (default: true)",
+    )
+    parser.add_argument(
+        "-n", "--dry-run",
+        action="store_true",
+        help="Show orphan sidecars without removing them",
+    )
+    parser.add_argument(
+        "-v", "--verbose",
+        action="store_true",
+        help="Print kept sidecars as well as orphans",
+    )
+    parser.add_argument(
+        "--delete",
+        action="store_true",
+        help="Delete orphan sidecars permanently instead of moving them to the Trash",
+    )
+    parser.add_argument(
+        "--include-json",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Also remove orphan .lm-sort-images.json sidecars (default: true)",
+    )
+    parser.add_argument(
+        "--trash-dir",
+        type=Path,
+        metavar="DIR",
+        help="Move orphan sidecars to DIR instead of the system Trash (faster on external drives)",
+    )
+    return parser
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    target = args.target.resolve()
+    if not target.is_dir():
+        print(f"ERROR: not a directory: {target}", file=sys.stderr)
+        return 2
+
+    if args.trash_dir is not None:
+        trash_path = args.trash_dir.expanduser().resolve()
+        if trash_path.exists() and not trash_path.is_dir():
+            print(f"ERROR: --trash-dir is not a directory: {trash_path}", file=sys.stderr)
+            return 2
+        configure_trash_dir(trash_path)
+
+    sidecars = iter_sidecars(target, args.recursive, include_json=args.include_json)
+    stats = Stats()
+    stats.scanned = len(sidecars)
+
+    scope = "recursively" if args.recursive else "top-level only"
+    print(f"clean-orphan-sidecars {SCRIPT_VERSION}")
+    print(f"Scanning {target} ({scope}); found {stats.scanned} sidecar(s).")
+    if args.dry_run:
+        print("Mode:   dry-run (nothing will be removed)")
+    elif args.delete:
+        print("Mode:   delete (orphans will be removed permanently)")
+    elif args.trash_dir is not None:
+        print(f"Mode:   trash-dir ({args.trash_dir.expanduser().resolve()})")
+    else:
+        print("Mode:   trash (orphans will be moved to the Trash)")
+    print()
+
+    verbose = args.verbose or args.dry_run
+    action = "would remove" if args.dry_run else ("delete" if args.delete else "trash")
+
+    for sidecar in sidecars:
+        stem = stem_for_sidecar(sidecar)
+        if has_related_media(sidecar.parent, stem):
+            stats.kept += 1
+            if verbose:
+                print(f"keep       {sidecar}")
+            continue
+
+        print(f"{action:10} {sidecar}")
+        try:
+            remove_sidecar(sidecar, delete=args.delete, dry_run=args.dry_run)
+            stats.removed += 1
+        except OSError as exc:
+            stats.errors += 1
+            print(f"ERROR      {sidecar}: {exc}", file=sys.stderr)
+
+    print()
+    print(
+        f"Done: scanned {stats.scanned}, kept {stats.kept}, "
+        f"{action} {stats.removed}, errors {stats.errors}"
+    )
+    return 1 if stats.errors else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

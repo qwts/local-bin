@@ -1,0 +1,497 @@
+#!/usr/bin/env python3
+"""
+rename-to-uuid — Normalize image/video filenames to UUIDs with XMP sidecars.
+
+For each image or video in DIRECTORY:
+  - Rename the file so its stem is a valid UUID (if it isn't already)
+  - Write an XMP sidecar (path.with_suffix(".xmp")) preserving the original name
+  - Optionally fix the file extension based on actual file type (--fix-extension)
+
+Non-image/video files are quarantined into DIRECTORY/lost+found/ unchanged.
+Existing .xmp sidecar files are always skipped (they are outputs, not inputs).
+
+Dependencies:
+  exiftool  (brew install exiftool)
+
+Typical use:
+  rename-to-uuid --dry-run ~/Downloads/inbox
+  rename-to-uuid ~/Downloads/inbox
+  rename-to-uuid --fix-extension ~/Downloads/inbox
+  rename-to-uuid --recursive --fix-extension ~/Pictures/staging
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import shutil
+import subprocess
+import sys
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+SCRIPT_VERSION = "1.0.0"
+LOST_FOUND_DIR = "lost+found"
+
+IMAGE_EXTENSIONS: frozenset[str] = frozenset({
+    ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif",
+    ".tif", ".tiff", ".heic", ".heif", ".avif",
+})
+
+RAW_EXTENSIONS: frozenset[str] = frozenset({
+    ".nef", ".arw", ".dng", ".cr2", ".cr3", ".raf",
+    ".rw2", ".pef", ".orf", ".sr2", ".srf", ".nrw",
+    ".dcr", ".kdc", ".mrw",
+})
+
+VIDEO_EXTENSIONS: frozenset[str] = frozenset({
+    ".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm",
+    ".wmv", ".flv", ".mts", ".m2ts", ".3gp", ".ogv",
+})
+
+MEDIA_EXTENSIONS: frozenset[str] = IMAGE_EXTENSIONS | RAW_EXTENSIONS | VIDEO_EXTENSIONS
+
+# exiftool FileType values for RAW formats. FileTypeExtension often reports "tif"
+# for these (TIFF-based containers), so FileType is the reliable source.
+RAW_FILE_TYPE_EXTENSIONS: dict[str, str] = {
+    "NEF": ".nef",
+    "ARW": ".arw",
+    "DNG": ".dng",
+    "CR2": ".cr2",
+    "CR3": ".cr3",
+    "RAF": ".raf",
+    "RW2": ".rw2",
+    "PEF": ".pef",
+    "ORF": ".orf",
+    "SR2": ".sr2",
+    "SRF": ".srf",
+    "NRW": ".nrw",
+    "DCR": ".dcr",
+    "KDC": ".kdc",
+    "MRW": ".mrw",
+}
+
+UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+
+
+# ---------------------------------------------------------------------------
+# Counters
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Stats:
+    processed: int = 0
+    renamed: int = 0
+    extension_fixed: int = 0
+    sidecars_written: int = 0
+    lost_found_moved: int = 0
+    skipped: int = 0
+    errors: list[str] = field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# exiftool helpers (stay-open session for batch speed)
+# ---------------------------------------------------------------------------
+
+def require_exiftool() -> str:
+    path = shutil.which("exiftool")
+    if not path:
+        sys.exit(
+            "Error: exiftool is required but not found on PATH.\n"
+            "  macOS: brew install exiftool\n"
+            "  Linux: sudo apt install libimage-exiftool-perl"
+        )
+    return path
+
+
+class ExifToolSession:
+    """Persistent exiftool process using -stay_open for batch operations."""
+
+    _READY = "{ready}"
+
+    def __init__(self, exiftool: str) -> None:
+        self._proc = subprocess.Popen(
+            [exiftool, "-stay_open", "True", "-@", "-"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+        )
+
+    def execute(self, *args: str) -> str:
+        if self._proc.stdin is None or self._proc.stdout is None:
+            raise RuntimeError("exiftool session is closed")
+
+        cmd = "\n".join(args) + "\n-execute\n"
+        self._proc.stdin.write(cmd)
+        self._proc.stdin.flush()
+
+        output: list[str] = []
+        while True:
+            line = self._proc.stdout.readline()
+            if not line:
+                raise RuntimeError("exiftool closed unexpectedly")
+            if line.rstrip("\r\n") == self._READY:
+                break
+            output.append(line)
+        return "".join(output).strip()
+
+    def run(self, *args: str) -> None:
+        result = self.execute(*args)
+        if "Error" in result or "due to errors" in result:
+            raise RuntimeError(f"exiftool failed: {result}")
+
+    def read_tag(self, path: Path, tag: str) -> str | None:
+        value = self.execute("-s3", f"-{tag}", str(path))
+        return value if value else None
+
+    def read_tags(self, path: Path, *tags: str) -> dict[str, str | None]:
+        if not tags:
+            return {}
+        raw = self.execute("-s3", *[f"-{tag}" for tag in tags], str(path))
+        values = raw.splitlines() if raw else []
+        out: dict[str, str | None] = {}
+        for i, tag in enumerate(tags):
+            val = values[i].strip() if i < len(values) else ""
+            out[tag] = val if val else None
+        return out
+
+    def close(self) -> None:
+        if self._proc.stdin is not None:
+            try:
+                self._proc.stdin.write("-stay_open\nFalse\n-execute\n")
+                self._proc.stdin.flush()
+            except OSError:
+                pass
+        self._proc.wait()
+
+    def __enter__(self) -> ExifToolSession:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+
+# ---------------------------------------------------------------------------
+# Directory scanning
+# ---------------------------------------------------------------------------
+
+def iter_files(directory: Path, recursive: bool, lost_found: Path) -> list[Path]:
+    """Yield all files in directory, excluding .xmp files, the lost+found dir,
+    and any existing sidecar outputs. Returns a sorted list for determinism."""
+    paths: list[Path] = []
+    if recursive:
+        for current_dir, dirnames, filenames in __import__("os").walk(directory):
+            current = Path(current_dir)
+            # prune lost+found from walk
+            dirnames[:] = [
+                d for d in dirnames
+                if (current / d).resolve() != lost_found.resolve()
+            ]
+            for name in filenames:
+                p = current / name
+                if p.suffix.lower() != ".xmp":
+                    paths.append(p)
+    else:
+        for p in directory.iterdir():
+            if p.is_file() and p.suffix.lower() != ".xmp":
+                paths.append(p)
+    return sorted(paths)
+
+
+# ---------------------------------------------------------------------------
+# Extension fixing
+# ---------------------------------------------------------------------------
+
+def extension_from_exiftool(session: ExifToolSession, path: Path) -> str | None:
+    """Return the canonical extension from exiftool, or None if unknown.
+
+    RAW formats are identified via FileType (FileTypeExtension often says "tif"
+    for TIFF-based RAW containers). Everything else uses FileTypeExtension.
+    """
+    tags = session.read_tags(path, "FileType", "FileTypeExtension")
+    file_type = tags.get("FileType")
+    if file_type:
+        ft_upper = file_type.upper()
+        for raw_type, ext in RAW_FILE_TYPE_EXTENSIONS.items():
+            if raw_type in ft_upper:
+                return ext
+
+    ext_raw = tags.get("FileTypeExtension")
+    if ext_raw:
+        return f".{ext_raw.lower()}"
+    return None
+
+
+def fix_extension(
+    session: ExifToolSession,
+    path: Path,
+    dry_run: bool,
+    stats: Stats,
+) -> Path:
+    """Return the (possibly corrected) path after fixing the extension."""
+    current_ext = path.suffix.lower()
+
+    correct_ext = extension_from_exiftool(session, path)
+    if not correct_ext:
+        return path  # exiftool couldn't identify; leave unchanged
+
+    if current_ext == correct_ext:
+        return path
+
+    # Extension mismatch — build new path
+    new_path = path.with_suffix(correct_ext)
+
+    # Collision: don't clobber an existing file
+    if new_path.exists() and new_path.resolve() != path.resolve():
+        print(f"  Warning: extension fix skipped (collision): {path.name} -> {new_path.name}")
+        return path
+
+    print(f"  ext fix: {path.name} -> {new_path.name}")
+    if not dry_run:
+        path.rename(new_path)
+    stats.extension_fixed += 1
+    return new_path
+
+
+# ---------------------------------------------------------------------------
+# UUID helpers
+# ---------------------------------------------------------------------------
+
+def is_uuid(stem: str) -> bool:
+    return bool(UUID_RE.match(stem))
+
+
+def unique_uuid_path(parent: Path, suffix: str) -> Path:
+    """Generate a UUID-named path that does not collide with existing files."""
+    for _ in range(10_000):
+        candidate = parent / f"{uuid.uuid4()}{suffix}"
+        if not candidate.exists():
+            return candidate
+    raise RuntimeError(f"Could not find a unique UUID filename in {parent}")
+
+
+def sidecar_path(media_path: Path) -> Path:
+    """Return the conventional sidecar path: stem.xmp (matching lm-sort-images)."""
+    return media_path.with_suffix(".xmp")
+
+
+# ---------------------------------------------------------------------------
+# XMP sidecar writing
+# ---------------------------------------------------------------------------
+
+def write_xmp_sidecar(
+    session: ExifToolSession,
+    *,
+    destination: Path,
+    original_path: Path,
+    dry_run: bool,
+) -> Path:
+    sidecar = sidecar_path(destination)
+    if dry_run:
+        return sidecar
+
+    session.run(
+        "-o", str(sidecar),
+        f"-XMP-dc:Title={original_path.stem}",
+        f"-XMP-dc:Description={original_path.name}",
+        f"-XMP-dc:Source={original_path}",
+        f"-XMP-xmp:CreatorTool=rename-to-uuid {SCRIPT_VERSION}",
+        f"-XMP-xmp:MetadataDate={datetime.now(timezone.utc).isoformat()}",
+    )
+    return sidecar
+
+
+# ---------------------------------------------------------------------------
+# lost+found
+# ---------------------------------------------------------------------------
+
+def move_to_lost_found(
+    path: Path,
+    lost_found: Path,
+    dry_run: bool,
+    stats: Stats,
+) -> None:
+    if not dry_run:
+        lost_found.mkdir(parents=True, exist_ok=True)
+
+    dest = lost_found / path.name
+    if dest.exists():
+        # Collision: add numeric suffix before extension
+        stem = path.stem
+        suffix = path.suffix
+        for i in range(1, 10_001):
+            candidate = lost_found / f"{stem}_{i}{suffix}"
+            if not candidate.exists():
+                dest = candidate
+                break
+        else:
+            print(f"  Warning: could not find safe destination in lost+found for {path.name}; skipping")
+            stats.errors.append(f"lost+found collision (gave up): {path}")
+            return
+
+    print(f"  lost+found: {path.name} -> {dest.relative_to(lost_found.parent)}")
+    if not dry_run:
+        shutil.move(str(path), str(dest))
+    stats.lost_found_moved += 1
+
+
+# ---------------------------------------------------------------------------
+# Core per-file processing
+# ---------------------------------------------------------------------------
+
+def process_media_file(
+    session: ExifToolSession,
+    path: Path,
+    *,
+    fix_ext: bool,
+    force_sidecar: bool,
+    dry_run: bool,
+    stats: Stats,
+) -> None:
+    stats.processed += 1
+    original_path = path
+
+    # 1. Fix extension first (before UUID rename so sidecar gets correct suffix)
+    if fix_ext:
+        path = fix_extension(session, path, dry_run, stats)
+
+    # 2. UUID rename if needed
+    current_stem = path.stem
+    needs_rename = not is_uuid(current_stem)
+
+    if needs_rename:
+        new_path = unique_uuid_path(path.parent, path.suffix.lower())
+
+        # Rename any co-located sidecar along with the media file
+        old_sidecar = sidecar_path(path)
+        new_sidecar = sidecar_path(new_path)
+
+        print(f"  rename: {path.name} -> {new_path.name}")
+        if not dry_run:
+            path.rename(new_path)
+            if old_sidecar.exists():
+                old_sidecar.rename(new_sidecar)
+
+        path = new_path
+        stats.renamed += 1
+
+    # 3. XMP sidecar
+    sidecar = sidecar_path(path)
+    sidecar_exists = sidecar.exists()
+
+    if sidecar_exists and not force_sidecar:
+        # Already has a sidecar; nothing left to do
+        if not needs_rename and (not fix_ext or stats.extension_fixed == 0):
+            stats.skipped += 1
+        return
+
+    # Determine original name for the sidecar.
+    # If the file was already UUID-named on entry, try to recover from existing
+    # sidecar or embedded metadata; otherwise fall back to the UUID stem.
+    if original_path.stem == path.stem:
+        # File was already UUID-named; try to find a better original name
+        recovered = None
+        if sidecar_exists:
+            # Read existing sidecar's Title (the original stem we stored)
+            recovered = session.read_tag(sidecar, "XMP-dc:Title") or \
+                        session.read_tag(sidecar, "XMP-dc:Source")
+        if not recovered:
+            recovered = session.read_tag(path, "OriginalFileName") or \
+                        session.read_tag(path, "Title")
+        if recovered:
+            original_path = Path(recovered) if "/" in recovered or "\\" in recovered else path.parent / recovered
+
+    action = "overwrite sidecar" if sidecar_exists else "write sidecar"
+    print(f"  {action}: {sidecar.name} (original={original_path.name})")
+    try:
+        write_xmp_sidecar(
+            session,
+            destination=path,
+            original_path=original_path,
+            dry_run=dry_run,
+        )
+        stats.sidecars_written += 1
+    except RuntimeError as exc:
+        print(f"  Warning: {exc}", file=sys.stderr)
+        stats.errors.append(f"sidecar write failed for {path}: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="rename-to-uuid",
+        description=(
+            "Normalize image/video filenames to UUIDs and write XMP sidecars.\n"
+            "Non-media files are moved to DIRECTORY/lost+found/ unchanged."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("directory", metavar="DIRECTORY", help="Directory to process")
+    parser.add_argument("--dry-run", action="store_true", help="Print planned actions without changing any files")
+    parser.add_argument("--recursive", action="store_true", help="Process subdirectories (default: top-level only)")
+    parser.add_argument("--fix-extension", action="store_true", help="Correct file extensions using exiftool (FileType for RAW, FileTypeExtension otherwise)")
+    parser.add_argument("--force-sidecar", action="store_true", help="Rewrite XMP sidecar even if one already exists")
+    args = parser.parse_args()
+
+    directory = Path(args.directory).resolve()
+    if not directory.is_dir():
+        sys.exit(f"Error: '{directory}' is not a directory")
+
+    exiftool_path = require_exiftool()
+    lost_found = directory / LOST_FOUND_DIR
+    stats = Stats()
+
+    files = iter_files(directory, args.recursive, lost_found)
+    if not files:
+        print(f"No files found in {directory}")
+        return
+
+    scope = "recursively" if args.recursive else "top-level only"
+    mode = " [dry-run]" if args.dry_run else ""
+    print(f"rename-to-uuid {SCRIPT_VERSION}{mode}")
+    print(f"Scanning {directory} ({scope}); found {len(files)} file(s).")
+    if args.dry_run:
+        print("Dry-run mode: no files will be changed.\n")
+
+    with ExifToolSession(exiftool_path) as session:
+        for path in files:
+            ext = path.suffix.lower()
+            if ext in MEDIA_EXTENSIONS:
+                process_media_file(
+                    session,
+                    path,
+                    fix_ext=args.fix_extension,
+                    force_sidecar=args.force_sidecar,
+                    dry_run=args.dry_run,
+                    stats=stats,
+                )
+            else:
+                move_to_lost_found(path, lost_found, args.dry_run, stats)
+
+    # Summary
+    print(f"\nDone.")
+    print(f"  Processed (media):    {stats.processed}")
+    print(f"  Renamed to UUID:      {stats.renamed}")
+    if args.fix_extension:
+        print(f"  Extensions fixed:     {stats.extension_fixed}")
+    print(f"  Sidecars written:     {stats.sidecars_written}")
+    print(f"  Skipped (up-to-date): {stats.skipped}")
+    print(f"  Moved to lost+found:  {stats.lost_found_moved}")
+    if stats.errors:
+        print(f"  Errors:               {len(stats.errors)}", file=sys.stderr)
+        for err in stats.errors:
+            print(f"    - {err}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

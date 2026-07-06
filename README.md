@@ -1,0 +1,104 @@
+# home-bin
+
+Personal `~/.bin` scripts for image-pipeline work, file renaming, rsync helpers, and miscellaneous automation.
+
+---
+
+## Setup
+
+```bash
+git clone git@github.com:qwtm/home-bin.git ~/.bin
+```
+
+Add `~/.bin` to your `PATH` in `~/.zshrc` or `~/.zprofile`:
+
+```bash
+export PATH="$HOME/.bin:$PATH"
+```
+
+### Python venv (required by the image pipeline scripts)
+
+```bash
+python3 -m venv ~/.bin/.lm-sort-images-venv
+source ~/.bin/.lm-sort-images-venv/bin/activate
+pip install -r ~/.bin/requirements.txt
+```
+
+Activate the venv before running any Python image-pipeline script, or prefix with `source ~/.bin/.lm-sort-images-venv/bin/activate &&`.
+
+### exiftool (required by rename scripts)
+
+```bash
+brew install exiftool
+```
+
+---
+
+## Image Pipeline
+
+Scripts for detecting, cleaning, and syncing images. They share `trash_util.py` for macOS Trash / custom-quarantine-dir support.
+
+| Script | Description |
+|---|---|
+| `detect-grey-block-corruption` | Detect images with horizontal grey-block corruption (JPEG, PNG, WebP, TIFF, AVIF, HEIC/HEIF, RAW). Prints results to stdout; exits non-zero if any corrupt files are found. |
+| `clean-corrupt-images` | Scan a directory tree and move grey-block corrupt images (and their XMP sidecars) to the Trash. Supports `--dry-run`, `--resume` via state file, and `--trash-dir` for external-drive quarantine. |
+| `clean-orphan-sidecars` | Move XMP and `lm-sort-images` JSON sidecars to the Trash when no matching media file exists in the same folder. |
+| `rsync-clean-images` | Rsync only images that pass the grey-block corruption check. Processes each immediate subfolder independently before moving on. |
+| `trash_util.py` | Shared module: move files to macOS Trash (`/usr/bin/trash`) or a user-specified directory. Imported by the other pipeline scripts. |
+
+---
+
+## LM Studio Photo Sorting
+
+Scripts that classify and sort images using a local [LM Studio](https://lmstudio.ai) vision model running at `http://127.0.0.1:1234`.
+
+| Script | Description |
+|---|---|
+| `lm-sort-images` | Classify images in the current directory into fixed category folders (portraits, concerts, screenshots, etc.) using an LM Studio vision model. Writes XMP sidecars and an audit log. Supports `--dry-run`, `--recursive`, `--resume`, `--sleep`. |
+| `lm-sort-images-dynamic.py` | Like `lm-sort-images` but organizes by album-level media type and visual style rather than narrow subject labels. Avoids subject-specific folder names; keeps subject detail in sidecars and the audit log. |
+
+Both default to model `gemma-4-e4b`. Override with `--model <name>`.
+
+---
+
+## Renaming
+
+| Script | Description |
+|---|---|
+| `rename-to-uuid` | Rename image/video files to UUID-based filenames, write XMP sidecars preserving the original name, and optionally fix extensions based on actual file type (`--fix-extension`). Non-media files go to `lost+found/`. Requires `exiftool`. |
+| `rename_date.sh` | Rename files to `<exif-date>_<uuid>.<ext>` using exiftool. Shallow scan (depth 1 in current directory). |
+| `rename_to_sha256.sh` | Rename files to their SHA-256 hash with corrected extension, then move to `./completed/`. Handles RAW formats that `file` misidentifies. |
+| `rename_cd_files.py` | Sanitize music-zip filenames to lowercase, alphanumeric + `_.,` only. |
+
+---
+
+## Rsync / Move
+
+| Script | Description |
+|---|---|
+| `rmv.sh` | Rsync-move: copy files from source to destination with `--checksum`, then delete source files only after each transfer is verified. Handles `Ctrl-C` safely (source files are never deleted unless the rsync succeeded). |
+| `rsync-clean-images` | See Image Pipeline above. |
+| `rsync-folders` | Rsync a sequence of numbered subdirectories (`Group N`) from a source parent into a destination. Supports `skip` mode (`--ignore-existing`). |
+
+---
+
+## Utility
+
+| Script | Description |
+|---|---|
+| `url-walk` | Enumerate URLs by incrementing or decrementing a captured number in a URL, check each for existence via HTTP, and append found URLs to an output file. Supports `--up`, `--down`, custom step, concurrency, and rate-limiting. |
+
+---
+
+## Dependencies summary
+
+| Dependency | Used by |
+|---|---|
+| Python 3.11+ | All `.py` scripts and extensionless Python scripts |
+| [Pillow](https://python-pillow.org) | `detect-grey-block-corruption`, `clean-corrupt-images`, `rsync-clean-images`, `lm-sort-images`, `lm-sort-images-dynamic.py` |
+| [pillow-heif](https://github.com/bigcat88/pillow_heif) | HEIC/HEIF support in the above |
+| [rawpy](https://letmaik.github.io/rawpy) | RAW format support (ARW, NEF, DNG, CR2, …) |
+| [numpy](https://numpy.org) | Grey-block detection algorithm |
+| [requests](https://docs.python-requests.org) | `lm-sort-images`, `lm-sort-images-dynamic.py`, `url-walk` |
+| [exiftool](https://exiftool.org) | `rename-to-uuid`, `rename_date.sh`, `rename_to_sha256.sh` |
+| [LM Studio](https://lmstudio.ai) | `lm-sort-images`, `lm-sort-images-dynamic.py` |

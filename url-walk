@@ -1,0 +1,289 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# url-walk.sh
+#
+# Checks generated URLs for existence and appends existing URLs to an output file.
+# Logs every generated URL and HTTP check result to stdout.
+#
+# Regex contract:
+#   The regex must contain ONE capture group around the number you want to mutate.
+#
+# Previously used / useful regex examples:
+#
+# 1. Generic filename number before extension:
+#    '([0-9]+)(?=[^0-9/?#&=]*\.(?:jpe?g|png|webp)\b)'
+#
+# 2. Picsets trailing image id after dash:
+#    '(?<=-)([0-9]+)(?=\.(?:jpe?g|png|webp)(?:[?#].*)?$)'
+#
+# 3. Picsets main set id before "_picsets_collection":
+#    '([0-9]+)(?=_picsets_collection[0-9]+-[0-9]+\.(?:jpe?g|png|webp))'
+#
+# 4. Picsets collection id:
+#    '(?<=_picsets_collection)([0-9]+)(?=-[0-9]+\.(?:jpe?g|png|webp))'
+#
+# 5. Gallery id with encoded/unencoded slash:
+#    'gallery(?:%2F|%252F|/)XE(?:%2F|%252F|/)6t(?:%2F|%252F|/)f7ZV7yA6tXE(?:%2F|%252F|/)\K([0-9]+)(?=\.(?:jpe?g|png|webp))'
+#
+# 6. Middle number in "0.264.webp&":
+#    '(?<=\.)([0-9]+)(?=\.(?:jpe?g|png|webp)(?:[?#&].*)?$)'
+
+usage() {
+  cat <<'EOF'
+Usage:
+  url-walk.sh --url URL --regex REGEX (--up|--down) --count N [options]
+
+Required:
+  --url URL          URL containing the number to mutate
+  --regex REGEX      Perl-compatible regex with ONE capture group around the number
+  --up               Increment the captured number
+  --down             Decrement the captured number
+  --count N          Number of candidate URLs to check
+
+Options:
+  --start N          Override starting number instead of extracting from URL
+  --out FILE         Output file for existing URLs; default: existing_urls.txt
+  --sleep SECONDS    Delay between requests; default: 0.25
+  --timeout SECONDS  curl timeout; default: 8
+  --user-agent UA    curl User-Agent string
+  --head-only        Only use HEAD; no Range GET fallback
+  --append           Append to output file instead of truncating it
+  -h, --help         Show help
+EOF
+}
+
+die() {
+  echo "error: $*" >&2
+  echo >&2
+  usage >&2
+  exit 1
+}
+
+url=""
+regex=""
+out="existing_urls.txt"
+direction=""
+count=""
+start=""
+sleep_s="0.25"
+timeout_s="8"
+user_agent="url-walk/1.0"
+head_only="0"
+append="0"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --url)
+      [[ $# -ge 2 ]] || die "--url requires a value"
+      url="$2"
+      shift 2
+      ;;
+    --regex)
+      [[ $# -ge 2 ]] || die "--regex requires a value"
+      regex="$2"
+      shift 2
+      ;;
+    --out)
+      [[ $# -ge 2 ]] || die "--out requires a value"
+      out="$2"
+      shift 2
+      ;;
+    --up)
+      direction="up"
+      shift
+      ;;
+    --down)
+      direction="down"
+      shift
+      ;;
+    --count|--steps|-n)
+      [[ $# -ge 2 ]] || die "--count requires a value"
+      count="$2"
+      shift 2
+      ;;
+    --start)
+      [[ $# -ge 2 ]] || die "--start requires a value"
+      start="$2"
+      shift 2
+      ;;
+    --sleep)
+      [[ $# -ge 2 ]] || die "--sleep requires a value"
+      sleep_s="$2"
+      shift 2
+      ;;
+    --timeout)
+      [[ $# -ge 2 ]] || die "--timeout requires a value"
+      timeout_s="$2"
+      shift 2
+      ;;
+    --user-agent)
+      [[ $# -ge 2 ]] || die "--user-agent requires a value"
+      user_agent="$2"
+      shift 2
+      ;;
+    --head-only)
+      head_only="1"
+      shift
+      ;;
+    --append)
+      append="1"
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      die "unknown argument: $1"
+      ;;
+  esac
+done
+
+[[ -n "$url" ]] || die "--url is required"
+[[ -n "$regex" ]] || die "--regex is required"
+[[ "$direction" == "up" || "$direction" == "down" ]] || die "must specify --up or --down"
+[[ -n "$count" ]] || die "--count is required"
+[[ "$count" =~ ^[0-9]+$ ]] || die "--count must be a positive integer"
+[[ "$count" -gt 0 ]] || die "--count must be greater than 0"
+
+extract_number() {
+  perl -Mstrict -Mwarnings -e '
+    my ($url, $re) = @ARGV;
+
+    if ($url =~ /$re/) {
+      for my $i (1 .. $#-) {
+        next unless defined $-[$i];
+        print substr($url, $-[$i], $+[$i] - $-[$i]);
+        exit 0;
+      }
+    }
+
+    exit 1;
+  ' "$url" "$regex"
+}
+
+replace_number() {
+  local new_number="$1"
+
+  perl -Mstrict -Mwarnings -e '
+    my ($url, $re, $new) = @ARGV;
+
+    if ($url =~ /$re/) {
+      for my $i (1 .. $#-) {
+        next unless defined $-[$i];
+
+        print substr($url, 0, $-[$i]);
+        print $new;
+        print substr($url, $+[$i]);
+        exit 0;
+      }
+    }
+
+    exit 1;
+  ' "$url" "$regex" "$new_number"
+}
+
+http_code_head() {
+  curl \
+    --location \
+    --silent \
+    --output /dev/null \
+    --write-out '%{http_code}' \
+    --head \
+    --connect-timeout "$timeout_s" \
+    --max-time "$timeout_s" \
+    --user-agent "$user_agent" \
+    -- "$1" || true
+}
+
+http_code_range_get() {
+  curl \
+    --location \
+    --silent \
+    --output /dev/null \
+    --write-out '%{http_code}' \
+    --range 0-0 \
+    --connect-timeout "$timeout_s" \
+    --max-time "$timeout_s" \
+    --user-agent "$user_agent" \
+    -- "$1" || true
+}
+
+check_url() {
+  local candidate="$1"
+  local code
+
+  echo "CHECK $candidate"
+
+  code="$(http_code_head "$candidate")"
+
+  if [[ "$code" =~ ^(2|3)[0-9][0-9]$ ]]; then
+    echo "FOUND HEAD $code $candidate"
+    return 0
+  fi
+
+  echo "MISS  HEAD $code $candidate"
+
+  if [[ "$head_only" == "1" ]]; then
+    return 1
+  fi
+
+  code="$(http_code_range_get "$candidate")"
+
+  if [[ "$code" =~ ^(2|3)[0-9][0-9]$ ]]; then
+    echo "FOUND RANGE_GET $code $candidate"
+    return 0
+  fi
+
+  echo "MISS  RANGE_GET $code $candidate"
+  return 1
+}
+
+if [[ -z "$start" ]]; then
+  start="$(extract_number)" || die "regex did not capture a number from URL"
+fi
+
+[[ "$start" =~ ^[0-9]+$ ]] || die "start number is not numeric: $start"
+
+width="${#start}"
+base=$((10#$start))
+
+if [[ "$append" != "1" ]]; then
+  : > "$out"
+fi
+
+echo "CONFIG url=$url"
+echo "CONFIG regex=$regex"
+echo "CONFIG start=$start"
+echo "CONFIG direction=$direction"
+echo "CONFIG count=$count"
+echo "CONFIG out=$out"
+echo "CONFIG sleep=$sleep_s"
+echo "CONFIG timeout=$timeout_s"
+echo "CONFIG head_only=$head_only"
+echo
+
+for ((i = 0; i < count; i++)); do
+  if [[ "$direction" == "up" ]]; then
+    n=$((base + i))
+  else
+    n=$((base - i))
+  fi
+
+  if (( n < 0 )); then
+    echo "SKIP negative=$n"
+    continue
+  fi
+
+  printf -v padded "%0${width}d" "$n"
+
+  candidate="$(replace_number "$padded")" || die "failed to replace number using regex"
+
+  if check_url "$candidate"; then
+    echo "$candidate" >> "$out"
+    echo "WRITE $out $candidate"
+  fi
+
+  sleep "$sleep_s"
+done

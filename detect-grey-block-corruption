@@ -1,0 +1,638 @@
+#!/usr/bin/env python3
+"""
+Detect images with horizontal grey-block corruption.
+
+This catches the common failure mode where part of the image decoded
+correctly but the rest is a flat neutral-grey placeholder block — often
+with a sharp horizontal boundary partway down the frame.
+
+Dependencies are installed in:
+  ~/.bin/.lm-sort-images-venv
+
+Supported formats include JPEG, PNG, WebP, TIFF, AVIF, HEIC/HEIF (via pillow-heif),
+and common camera RAW formats such as ARW, NEF, DNG, CR2, ORF, RAF (via rawpy).
+
+Examples:
+  detect-grey-block-corruption photo.jpg
+  detect-grey-block-corruption -r ~/Downloads
+  detect-grey-block-corruption --json *.jpg
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from PIL import Image, ImageFile, UnidentifiedImageError
+
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - numpy is expected in lm-sort-images-venv
+    np = None  # type: ignore[assignment]
+
+
+JPEG_SUFFIXES = {".jpg", ".jpeg", ".jpe", ".jfif", ".mpo"}
+HEIF_SUFFIXES = {".heic", ".heif", ".hif"}
+RAW_SUFFIXES = {
+    ".arw",
+    ".srf",
+    ".sr2",
+    ".nef",
+    ".nrw",
+    ".dng",
+    ".cr2",
+    ".cr3",
+    ".orf",
+    ".rw2",
+    ".pef",
+    ".ptx",
+    ".raf",
+    ".raw",
+    ".3fr",
+    ".fff",
+    ".iiq",
+    ".mef",
+    ".mos",
+    ".kdc",
+    ".dcr",
+    ".erf",
+}
+COMMON_SUFFIXES = {
+    ".jpg",
+    ".jpeg",
+    ".jpe",
+    ".jfif",
+    ".mpo",
+    ".png",
+    ".webp",
+    ".gif",
+    ".bmp",
+    ".tif",
+    ".tiff",
+    ".avif",
+}
+IMAGE_SUFFIXES = COMMON_SUFFIXES | HEIF_SUFFIXES | RAW_SUFFIXES
+
+ANALYSIS_MAX_SIZE = 1024
+
+_heif_registered = False
+
+
+@dataclass(frozen=True)
+class CorruptionReport:
+    path: str
+    corrupted: bool
+    boundary_y: int | None
+    corrupt_height: int
+    corrupt_ratio: float
+    good_variance: float
+    corrupt_variance: float
+    corrupt_grey: tuple[int, int, int] | None
+    reason: str
+
+
+def iter_image_paths(paths: list[Path], recursive: bool) -> list[Path]:
+    found: list[Path] = []
+    for path in paths:
+        if path.is_file():
+            if path.suffix.lower() in IMAGE_SUFFIXES:
+                found.append(path)
+            continue
+        if not path.is_dir():
+            continue
+        pattern = "**/*" if recursive else "*"
+        for candidate in sorted(path.glob(pattern)):
+            if candidate.is_file() and candidate.suffix.lower() in IMAGE_SUFFIXES:
+                found.append(candidate)
+    return found
+
+
+def ensure_heif_opener() -> None:
+    global _heif_registered
+    if _heif_registered:
+        return
+    try:
+        import pillow_heif
+
+        pillow_heif.register_heif_opener()
+    except ImportError:
+        pass
+    _heif_registered = True
+
+
+def validate_image_magic(path: Path, suffix: str) -> None:
+    try:
+        with path.open("rb") as handle:
+            header = handle.read(12)
+    except OSError as exc:
+        raise UnidentifiedImageError(str(exc)) from exc
+
+    if suffix in JPEG_SUFFIXES:
+        if len(header) < 3 or not header.startswith(b"\xff\xd8\xff"):
+            raise UnidentifiedImageError("missing JPEG header")
+        try:
+            with path.open("rb") as handle:
+                handle.seek(0, 2)
+                size = handle.tell()
+                handle.seek(max(0, size - 4096))
+                tail = handle.read()
+        except OSError as exc:
+            raise UnidentifiedImageError(str(exc)) from exc
+        trimmed = tail.rstrip(b"\x00 \t\r\n")
+        if not trimmed.endswith(b"\xff\xd9"):
+            raise UnidentifiedImageError("missing JPEG end marker")
+        return
+
+    if len(header) < 12:
+        raise UnidentifiedImageError("file too small to be a valid image")
+
+    if suffix == ".png":
+        if not header.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise UnidentifiedImageError("missing PNG header")
+        return
+
+    if suffix == ".gif":
+        if not (header.startswith(b"GIF87a") or header.startswith(b"GIF89a")):
+            raise UnidentifiedImageError("missing GIF header")
+        return
+
+    if suffix == ".bmp":
+        if not header.startswith(b"BM"):
+            raise UnidentifiedImageError("missing BMP header")
+        return
+
+    if suffix == ".webp":
+        if header[:4] != b"RIFF" or header[8:12] != b"WEBP":
+            raise UnidentifiedImageError("missing WebP header")
+        return
+
+    if suffix in {".tif", ".tiff"}:
+        if not (header.startswith(b"II*\x00") or header.startswith(b"MM\x00*")):
+            raise UnidentifiedImageError("missing TIFF header")
+        return
+
+
+def load_rgb_image(path: Path, *, max_size: int = ANALYSIS_MAX_SIZE) -> Image.Image:
+    ensure_heif_opener()
+    suffix = path.suffix.lower()
+
+    if suffix in RAW_SUFFIXES:
+        try:
+            import rawpy
+        except ImportError as exc:
+            raise UnidentifiedImageError(
+                f"rawpy is required to inspect {suffix} files"
+            ) from exc
+
+        with rawpy.imread(str(path)) as raw:
+            rgb_array = raw.postprocess(use_camera_wb=True, half_size=True)
+        image = Image.fromarray(rgb_array)
+        if max(image.size) > max_size:
+            image.thumbnail((max_size, max_size), Image.Resampling.BILINEAR)
+        return image.copy()
+
+    validate_image_magic(path, suffix)
+
+    ImageFile.LOAD_TRUNCATED_IMAGES = False
+    with Image.open(path) as image:
+        image.load()
+        rgb = image.convert("RGB")
+        if max(rgb.size) > max_size:
+            rgb.thumbnail((max_size, max_size), Image.Resampling.BILINEAR)
+        return rgb.copy()
+
+
+def row_metrics(image: Image.Image, sample_cols: int = 256) -> list[tuple[float, float, float, float, float]]:
+    rgb = image.convert("RGB")
+    width, height = rgb.size
+    if np is not None:
+        step = max(1, width // sample_cols)
+        sampled = np.asarray(rgb, dtype=np.float64)[:, ::step, :]
+        reds = sampled[:, :, 0]
+        greens = sampled[:, :, 1]
+        blues = sampled[:, :, 2]
+        mean_red = reds.mean(axis=1)
+        mean_green = greens.mean(axis=1)
+        mean_blue = blues.mean(axis=1)
+        variance = (reds.var(axis=1) + greens.var(axis=1) + blues.var(axis=1)) / 3.0
+        color_spread = (
+            np.maximum(np.maximum(mean_red, mean_green), mean_blue)
+            - np.minimum(np.minimum(mean_red, mean_green), mean_blue)
+        )
+        return list(zip(
+            variance.tolist(),
+            color_spread.tolist(),
+            mean_red.tolist(),
+            mean_green.tolist(),
+            mean_blue.tolist(),
+        ))
+
+    pixels = rgb.load()
+    step = max(1, width // sample_cols)
+
+    metrics: list[tuple[float, float, float, float, float]] = []
+    for y in range(height):
+        reds: list[float] = []
+        greens: list[float] = []
+        blues: list[float] = []
+        for x in range(0, width, step):
+            red, green, blue = pixels[x, y]
+            reds.append(red)
+            greens.append(green)
+            blues.append(blue)
+
+        mean_red = sum(reds) / len(reds)
+        mean_green = sum(greens) / len(greens)
+        mean_blue = sum(blues) / len(blues)
+        variance = (
+            sum((value - mean_red) ** 2 for value in reds)
+            + sum((value - mean_green) ** 2 for value in greens)
+            + sum((value - mean_blue) ** 2 for value in blues)
+        ) / (3 * len(reds))
+        color_spread = max(mean_red, mean_green, mean_blue) - min(mean_red, mean_green, mean_blue)
+        metrics.append((variance, color_spread, mean_red, mean_green, mean_blue))
+
+    return metrics
+
+
+def is_flat_grey_row(
+    variance: float,
+    color_spread: float,
+    mean_red: float,
+    mean_green: float,
+    mean_blue: float,
+    *,
+    variance_threshold: float,
+    color_spread_threshold: float,
+) -> bool:
+    brightness = 0.299 * mean_red + 0.587 * mean_green + 0.114 * mean_blue
+    return (
+        variance <= variance_threshold
+        and color_spread <= color_spread_threshold
+        and 40 <= brightness <= 220
+    )
+
+
+def region_mean_rgb(rows: list[tuple[float, float, float, float, float]]) -> tuple[float, float, float]:
+    if not rows:
+        return (0.0, 0.0, 0.0)
+    count = len(rows)
+    mean_red = sum(row[2] for row in rows) / count
+    mean_green = sum(row[3] for row in rows) / count
+    mean_blue = sum(row[4] for row in rows) / count
+    return mean_red, mean_green, mean_blue
+
+
+def color_distance(left: tuple[float, float, float], right: tuple[float, float, float]) -> float:
+    return sum((a - b) ** 2 for a, b in zip(left, right)) ** 0.5
+
+
+def region_luminance_std(rows: list[tuple[float, float, float, float, float]]) -> float:
+    if len(rows) < 2:
+        return 0.0
+    luminances = [0.299 * row[2] + 0.587 * row[3] + 0.114 * row[4] for row in rows]
+    mean = sum(luminances) / len(luminances)
+    return (sum((value - mean) ** 2 for value in luminances) / len(luminances)) ** 0.5
+
+
+def row_rgb(row: tuple[float, float, float, float, float]) -> tuple[float, float, float]:
+    return row[2], row[3], row[4]
+
+
+def find_sharp_boundary(
+    metrics: list[tuple[float, float, float, float, float]],
+    *,
+    search_fraction: float = 0.15,
+) -> tuple[int, float]:
+    height = len(metrics)
+    search_until = max(2, int(height * search_fraction))
+    best_y = 0
+    best_jump = 0.0
+    for y in range(1, min(search_until, height)):
+        jump = color_distance(row_rgb(metrics[y - 1]), row_rgb(metrics[y]))
+        if jump > best_jump:
+            best_jump = jump
+            best_y = y
+    return best_y, best_jump
+
+
+def is_homogeneous_grey_block(
+    rows: list[tuple[float, float, float, float, float]],
+    *,
+    variance_threshold: float,
+    color_spread_threshold: float,
+) -> bool:
+    if not rows:
+        return False
+    if region_luminance_std(rows) > 8.0:
+        return False
+    flat_rows = 0
+    for row in rows:
+        if is_flat_grey_row(
+            row[0],
+            row[1],
+            row[2],
+            row[3],
+            row[4],
+            variance_threshold=variance_threshold,
+            color_spread_threshold=color_spread_threshold,
+        ):
+            flat_rows += 1
+    return flat_rows / len(rows) >= 0.95
+
+
+def detect_grey_block_corruption(
+    path: Path,
+    *,
+    min_corrupt_ratio: float = 0.10,
+    variance_ratio: float = 8.0,
+    min_good_variance: float = 120.0,
+    color_spread_threshold: float = 18.0,
+    max_analysis_size: int = ANALYSIS_MAX_SIZE,
+) -> CorruptionReport:
+    try:
+        with load_rgb_image(path, max_size=max_analysis_size) as image:
+            metrics = row_metrics(image)
+            height = len(metrics)
+    except (UnidentifiedImageError, OSError, ValueError, SyntaxError, MemoryError, Image.DecompressionBombError) as exc:
+        return CorruptionReport(
+            path=str(path),
+            corrupted=False,
+            boundary_y=None,
+            corrupt_height=0,
+            corrupt_ratio=0.0,
+            good_variance=0.0,
+            corrupt_variance=0.0,
+            corrupt_grey=None,
+            reason=f"unreadable: {exc}",
+        )
+
+    if height < 8:
+        return CorruptionReport(
+            path=str(path),
+            corrupted=False,
+            boundary_y=None,
+            corrupt_height=0,
+            corrupt_ratio=0.0,
+            good_variance=0.0,
+            corrupt_variance=0.0,
+            corrupt_grey=None,
+            reason="unreadable: decoded image too small",
+        )
+
+    # Use a fixed threshold to find grey rows; do not derive it from a
+    # "good region" estimate that may itself be mostly grey.
+    variance_threshold = 25.0
+
+    corrupt_start = height
+    for y in range(height - 1, -1, -1):
+        variance, color_spread, mean_red, mean_green, mean_blue = metrics[y]
+        if is_flat_grey_row(
+            variance,
+            color_spread,
+            mean_red,
+            mean_green,
+            mean_blue,
+            variance_threshold=variance_threshold,
+            color_spread_threshold=color_spread_threshold,
+        ):
+            corrupt_start = y
+            continue
+        break
+
+    corrupt_height = height - corrupt_start
+    corrupt_ratio = corrupt_height / height
+    good_rows = metrics[:corrupt_start]
+    good_variance = sum(row[0] for row in good_rows) / len(good_rows) if good_rows else 0.0
+    max_good_variance = max((row[0] for row in good_rows), default=0.0)
+
+    if corrupt_height == 0:
+        return CorruptionReport(
+            path=str(path),
+            corrupted=False,
+            boundary_y=None,
+            corrupt_height=0,
+            corrupt_ratio=0.0,
+            good_variance=good_variance,
+            corrupt_variance=0.0,
+            corrupt_grey=None,
+            reason="no flat grey block at bottom",
+        )
+
+    corrupt_rows = metrics[corrupt_start:]
+    corrupt_variance = sum(row[0] for row in corrupt_rows) / len(corrupt_rows)
+    mean_red = round(sum(row[2] for row in corrupt_rows) / len(corrupt_rows))
+    mean_green = round(sum(row[3] for row in corrupt_rows) / len(corrupt_rows))
+    mean_blue = round(sum(row[4] for row in corrupt_rows) / len(corrupt_rows))
+    corrupt_grey = (mean_red, mean_green, mean_blue)
+    good_rgb = region_mean_rgb(good_rows)
+    corrupt_rgb = region_mean_rgb(corrupt_rows)
+    region_color_delta = color_distance(good_rgb, corrupt_rgb)
+    corrupt_luminance_std = region_luminance_std(corrupt_rows)
+
+    if corrupt_ratio < min_corrupt_ratio:
+        return CorruptionReport(
+            path=str(path),
+            corrupted=False,
+            boundary_y=corrupt_start,
+            corrupt_height=corrupt_height,
+            corrupt_ratio=corrupt_ratio,
+            good_variance=good_variance,
+            corrupt_variance=corrupt_variance,
+            corrupt_grey=corrupt_grey,
+            reason="grey block too small",
+        )
+
+    if not good_rows:
+        boundary_y, boundary_jump = find_sharp_boundary(metrics)
+        if boundary_y > 0 and boundary_jump >= 8.0:
+            candidate_good = metrics[:boundary_y]
+            candidate_corrupt = metrics[boundary_y:]
+            candidate_ratio = len(candidate_corrupt) / height
+            if (
+                candidate_ratio >= min_corrupt_ratio
+                and is_homogeneous_grey_block(
+                    candidate_corrupt,
+                    variance_threshold=variance_threshold,
+                    color_spread_threshold=color_spread_threshold,
+                )
+            ):
+                return CorruptionReport(
+                    path=str(path),
+                    corrupted=True,
+                    boundary_y=boundary_y,
+                    corrupt_height=len(candidate_corrupt),
+                    corrupt_ratio=candidate_ratio,
+                    good_variance=sum(row[0] for row in candidate_good) / len(candidate_good),
+                    corrupt_variance=sum(row[0] for row in candidate_corrupt) / len(candidate_corrupt),
+                    corrupt_grey=tuple(round(value) for value in region_mean_rgb(candidate_corrupt)),
+                    reason="horizontal grey-block corruption",
+                )
+
+        return CorruptionReport(
+            path=str(path),
+            corrupted=True,
+            boundary_y=corrupt_start,
+            corrupt_height=corrupt_height,
+            corrupt_ratio=corrupt_ratio,
+            good_variance=good_variance,
+            corrupt_variance=corrupt_variance,
+            corrupt_grey=corrupt_grey,
+            reason="uniform grey image (likely corrupt decode)",
+        )
+
+    good_ratio = len(good_rows) / height
+    tiny_top_strip = (
+        good_ratio <= 0.10
+        and corrupt_ratio >= 0.85
+        and corrupt_luminance_std <= 8.0
+    )
+
+    # A thin strip of real content above a large grey block still counts as
+    # corruption. Low-variance content (e.g. a plain wall) is detected via
+    # color contrast and homogeneity of the grey block versus the strip.
+    has_detail = max_good_variance >= min_good_variance
+    if not has_detail and corrupt_ratio >= 0.75:
+        has_detail = max_good_variance >= 20.0
+    if not has_detail and corrupt_ratio >= 0.90:
+        has_detail = max_good_variance >= 5.0 and len(good_rows) >= 1
+
+    has_region_contrast = (
+        region_color_delta >= 35.0
+        and corrupt_luminance_std <= 8.0
+        and len(good_rows) >= 1
+    )
+    if not has_region_contrast and corrupt_ratio >= 0.90:
+        has_region_contrast = (
+            region_color_delta >= 12.0
+            and corrupt_luminance_std <= 8.0
+            and len(good_rows) >= 1
+        )
+
+    if tiny_top_strip or (has_region_contrast and corrupt_ratio >= min_corrupt_ratio):
+        return CorruptionReport(
+            path=str(path),
+            corrupted=True,
+            boundary_y=corrupt_start,
+            corrupt_height=corrupt_height,
+            corrupt_ratio=corrupt_ratio,
+            good_variance=good_variance,
+            corrupt_variance=corrupt_variance,
+            corrupt_grey=corrupt_grey,
+            reason="horizontal grey-block corruption",
+        )
+
+    if not has_detail and not has_region_contrast:
+        return CorruptionReport(
+            path=str(path),
+            corrupted=False,
+            boundary_y=corrupt_start,
+            corrupt_height=corrupt_height,
+            corrupt_ratio=corrupt_ratio,
+            good_variance=good_variance,
+            corrupt_variance=corrupt_variance,
+            corrupt_grey=corrupt_grey,
+            reason="top region lacks enough detail",
+        )
+
+    detail_variance = max(good_variance, max_good_variance)
+    if detail_variance / max(corrupt_variance, 1.0) < variance_ratio:
+        return CorruptionReport(
+            path=str(path),
+            corrupted=False,
+            boundary_y=corrupt_start,
+            corrupt_height=corrupt_height,
+            corrupt_ratio=corrupt_ratio,
+            good_variance=good_variance,
+            corrupt_variance=corrupt_variance,
+            corrupt_grey=corrupt_grey,
+            reason="variance contrast too weak",
+        )
+
+    return CorruptionReport(
+        path=str(path),
+        corrupted=True,
+        boundary_y=corrupt_start,
+        corrupt_height=corrupt_height,
+        corrupt_ratio=corrupt_ratio,
+        good_variance=good_variance,
+        corrupt_variance=corrupt_variance,
+        corrupt_grey=corrupt_grey,
+        reason="horizontal grey-block corruption",
+    )
+
+
+def format_report(report: CorruptionReport) -> str:
+    if report.reason.startswith("unreadable:"):
+        return f"{report.path}: unreadable ({report.reason.removeprefix('unreadable: ')})"
+
+    if not report.corrupted:
+        return f"{report.path}: ok ({report.reason})"
+
+    grey = report.corrupt_grey or (0, 0, 0)
+    pct = report.corrupt_ratio * 100
+    return (
+        f"{report.path}: CORRUPT at y={report.boundary_y} "
+        f"({report.corrupt_height}px, {pct:.1f}% grey block rgb{grey})"
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Detect images with a flat grey block covering part of the frame.",
+    )
+    parser.add_argument("paths", nargs="+", type=Path, help="Image files or directories")
+    parser.add_argument("-r", "--recursive", action="store_true", help="Scan directories recursively")
+    parser.add_argument("--json", action="store_true", help="Print JSON output")
+    parser.add_argument(
+        "--min-ratio",
+        type=float,
+        default=0.10,
+        help="Minimum corrupt-region height as a fraction of image height (default: 0.10)",
+    )
+    parser.add_argument(
+        "--variance-ratio",
+        type=float,
+        default=8.0,
+        help="Required good/corrupt variance ratio (default: 8.0)",
+    )
+    return parser
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    image_paths = iter_image_paths(args.paths, args.recursive)
+    if not image_paths:
+        print("No image files found.", file=sys.stderr)
+        return 2
+
+    reports = [
+        detect_grey_block_corruption(
+            path,
+            min_corrupt_ratio=args.min_ratio,
+            variance_ratio=args.variance_ratio,
+        )
+        for path in image_paths
+    ]
+
+    unreadable = [report for report in reports if report.reason.startswith("unreadable:")]
+    corrupted = [report for report in reports if report.corrupted]
+
+    if args.json:
+        print(json.dumps([asdict(report) for report in reports], indent=2))
+    else:
+        for report in reports:
+            print(format_report(report))
+
+    if unreadable:
+        return 2
+    if corrupted:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
