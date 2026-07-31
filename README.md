@@ -34,9 +34,10 @@ After cloning on a fresh Mac:
 ~/.bin/new-machine/setup-brew
 ~/.bin/new-machine/setup-zsh
 ~/.bin/new-machine/setup-git-hooks
+~/.bin/new-machine/setup-gh
 ```
 
-`setup-brew` installs Homebrew if missing (the installer wires `brew shellenv` into your shell when needed). `setup-git-hooks` installs gitleaks via brew, then sets `core.hooksPath` to `new-machine/git-hooks/` so pre-commit runs `gitleaks protect --staged` before each commit. `setup-zsh` installs starter `~/.zshenv`, `~/.zprofile`, and `~/.zshrc` (adds `~/.bin` to `PATH`) only when each file is missing; existing files are never overwritten. All setup scripts are safe to re-run.
+`setup-brew` installs Homebrew if missing (the installer wires `brew shellenv` into your shell when needed). `setup-git-hooks` installs gitleaks via brew, then sets `core.hooksPath` to `new-machine/git-hooks/` so pre-commit runs `gitleaks protect --staged` before each commit. `setup-zsh` installs starter `~/.zshenv`, `~/.zprofile`, and `~/.zshrc` (adds `~/.bin` to `PATH`) only when each file is missing; existing files are never overwritten. `setup-gh` installs the GitHub CLI via brew, sets `git_protocol` to SSH, generates a per-machine RSA 4096 key at `~/.ssh/id_rsa_github` when missing, wires `Host github.com` in `~/.ssh/config`, runs `gh auth login` only if needed, uploads the public key for both authentication and signing, and configures global Git SSH commit/tag signing (`gpg.format=ssh`, `commit.gpgsign=true`). All setup scripts are safe to re-run.
 
 ### exiftool (required by rename scripts)
 
