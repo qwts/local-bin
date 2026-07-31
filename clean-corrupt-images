@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/Users/chris/.bin/.lm-sort-images-venv/bin/python3
 """
 Move grey-block corrupt images to the Trash.
 
@@ -445,6 +445,16 @@ def main() -> int:
     image_paths = detector.iter_image_paths([target], args.recursive)
     if not image_paths:
         print("No image files found.", file=sys.stderr)
+        return 2
+    try:
+        detector.ensure_required_decoders(image_paths)
+    except detector.DecoderUnavailableError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        print(
+            "No files were checked or moved. Re-run with an environment that "
+            "has the required decoder installed.",
+            file=sys.stderr,
+        )
         return 2
 
     groups = group_images(target, image_paths)

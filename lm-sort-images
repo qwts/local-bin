@@ -1,14 +1,30 @@
-#!/usr/bin/env python3
+#!/Users/chris/.bin/.lm-sort-images-venv/bin/python3
 """
-Classify and sort images in the current directory using an LM Studio vision model.
+Classify and sort images in a photo library using an LM Studio vision model.
+
+This is the merged lm-sort-images: a policy-driven organizer that sorts by
+album-level media type, capture context, and visual style instead of narrow
+subject labels. It deliberately avoids generic folders such as "blank",
+"person", "misc", subject-only folders such as "dog_naps", "porsche",
+"guitars", and source/container parents such as "Internet/<category>". Subject
+details are kept in sidecar metadata and the audit log.
+
+Existing folders are cataloged and offered to the model only when they pass a
+style/context policy; the model reuses albums by catalog ID rather than by
+name, so it cannot get lazy and dump everything into a folder you already
+created (e.g. an "AI" bucket). Lazy or invalid decisions are rewritten into a
+style-level section/album_style fallback path.
+
+When the target tree lives on an external drive, the script refuses to move
+files unless that /Volumes mount is present (use --dry-run to preview anyway).
 
 Dependencies are installed in:
   ~/.bin/.lm-sort-images-venv
 
 Typical use:
   cd /path/to/images
-  lm-sort-images --dry-run
-  lm-sort-images
+  lm-sort-images --dry-run --recursive --limit 30
+  lm-sort-images --recursive
 """
 
 from __future__ import annotations
@@ -23,11 +39,13 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import uuid
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
 
 import requests
@@ -36,77 +54,21 @@ from PIL import Image, ImageStat, UnidentifiedImageError
 
 LM_STUDIO_URL = "http://127.0.0.1:1234/v1/chat/completions"
 DEFAULT_MODEL = "gemma-4-e4b"
-MAX_SIDE = 512
-JPEG_QUALITY = 82
-MAX_TOKENS = 320
-SCRIPT_VERSION = "2026-06-07.3"
-SYSTEM_PROMPT = (
-    "You are an image classification assistant. Return only valid JSON matching "
-    "the requested schema. Do not use generic, unclear, or catch-all categories."
-)
-RESPONSE_SCHEMA = {
-    "type": "object",
-    "additionalProperties": False,
-    "required": ["category", "confidence", "reason", "metadata"],
-    "properties": {
-        "category": {
-            "type": "string",
-            "description": (
-                "A predefined category, an existing folder category from the prompt, "
-                "or a specific new snake_case category. Do not return generic catch-all categories."
-            ),
-        },
-        "confidence": {
-            "type": "number",
-            "minimum": 0,
-            "maximum": 1,
-        },
-        "reason": {
-            "type": "string",
-            "description": "Brief visual explanation for the category choice.",
-        },
-        "metadata": {
-            "type": "object",
-            "additionalProperties": False,
-            "required": ["description", "keywords"],
-            "properties": {
-                "description": {
-                    "type": "string",
-                    "description": "One concise sentence describing visible image content.",
-                },
-                "keywords": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Specific searchable keywords, not generic buckets.",
-                },
-            },
-        },
-    },
-}
-
-CATEGORIES = {
-    "professional_portrait": "./portraits",
-    "family": "./family",
-    "adult": "./adult",
-    "live_concerts": "./concerts",
-    "musician_portraits": "./rockbands",
-    "music_instruments": "./msuic_instruments",
-    "combat_sports": "./sports",
-    "landscapes_nature": "./landscapes",
-    "personal_people": "./people",
-    "software_screenshots": "./screenshots",
-    "diagrams_charts": "./info_charts",
-    "art": "./art",
-    "stills": "./stills",
-    "corrupt": "./corrupt",
-    "no_content": "./corrupt",
-    "duplicate": "./duplicates",
-}
+MAX_SIDE = 640
+JPEG_QUALITY = 84
+MAX_TOKENS = 520
+SCRIPT_VERSION = "2026-07-06.merged.1"
 
 CLASSIFICATIONS_DIR = Path("./classifications")
-DUPLICATE_CATEGORY = "duplicate"
+DEFAULT_REVIEW_FOLDER = "_needs_review"
+DEFAULT_DUPLICATES_FOLDER = "_duplicates"
+DEFAULT_NO_CONTENT_FOLDER = "_needs_review/no_content"
+DEFAULT_CORRUPT_FOLDER = "_needs_review/corrupt"
+DEFAULT_UNCERTAIN_FOLDER = "_needs_review/uncertain_album"
+
 CATEGORY_SLUG_PATTERN = re.compile(r"[^a-z0-9_]+")
-GENERIC_CATEGORIES = {"trash", "skip", "misc", "other", "unknown", "my_library"}
+FILENAME_SAFE_PATTERN = re.compile(r"[^A-Za-z0-9._ -]+")
+EXISTING_ALBUM_ID_PATTERN = re.compile(r"^a\d{3,5}$")
 
 IMAGE_EXTENSIONS = {
     ".jpg",
@@ -121,15 +83,552 @@ IMAGE_EXTENSIONS = {
     ".heif",
 }
 
+# These are not final folders. They are source/inbox/container names that should
+# not be used as album parents unless the user explicitly overrides the policy.
+SOURCE_CONTAINER_TERMS = {
+    "archive",
+    "archives",
+    "browser",
+    "browsers",
+    "camera_roll",
+    "capture",
+    "captures",
+    "download",
+    "downloaded",
+    "downloads",
+    "dump",
+    "external",
+    "from_web",
+    "holding",
+    "image_dump",
+    "import",
+    "imported",
+    "imports",
+    "inbox",
+    "incoming",
+    "internet",
+    "library",
+    "media",
+    "online",
+    "photo_library",
+    "photos",
+    "pictures",
+    "raw",
+    "save",
+    "saved",
+    "saved_images",
+    "source",
+    "sources",
+    "staging",
+    "tmp",
+    "temp",
+    "unsorted",
+    "web",
+    "web_images",
+    "wrong_extension",
+}
+
+MANAGED_TOP_LEVEL_NAMES = {
+    CLASSIFICATIONS_DIR.name,
+    DEFAULT_REVIEW_FOLDER,
+    DEFAULT_DUPLICATES_FOLDER,
+}
+
+# Canonical roots are stable library sections. They are intentionally about
+# medium/context/style rather than subject identity.
+CANONICAL_ROOTS = {
+    "personal_photos",
+    "adult_explicit",
+    "screen_media",
+    "software_screenshots",
+    "documents_scans",
+    "artwork_graphics",
+    "events_performances",
+    "sports_action",
+    "vehicle_photography",
+    "nature_landscapes",
+    "architecture_places",
+    "object_reference",
+    "food_lifestyle",
+    "reference_images",
+}
+
+ROOT_SYNONYMS = {
+    "personal_photos": {
+        "camera",
+        "camera_photos",
+        "casual_photos",
+        "domestic_photos",
+        "family",
+        "family_photos",
+        "iphone_photos",
+        "personal",
+        "personal_photo",
+        "personal_photos",
+        "personal_snapshots",
+        "photos_personal",
+        "snapshots",
+    },
+    "adult_explicit": {
+        "adult",
+        "adult_content",
+        "adult_explicit",
+        "adult_photos",
+        "explicit",
+        "explicit_adult",
+        "nsfw",
+        "porn",
+        "pornography",
+        "sexual_content",
+    },
+    "screen_media": {
+        "animation_stills",
+        "anime",
+        "cartoon",
+        "cartoon_stills",
+        "film_stills",
+        "movie_stills",
+        "screen_media",
+        "stills",
+        "streaming_stills",
+        "tv_stills",
+        "video_stills",
+    },
+    "software_screenshots": {
+        "app_screenshots",
+        "computer_screenshots",
+        "desktop_screenshots",
+        "phone_screenshots",
+        "screens",
+        "screenshots",
+        "software",
+        "software_screenshots",
+        "ui_screenshots",
+    },
+    "documents_scans": {
+        "documents",
+        "document_scans",
+        "documents_scans",
+        "forms",
+        "paperwork",
+        "receipts",
+        "scanned_documents",
+        "scans",
+    },
+    "artwork_graphics": {
+        "album_art",
+        "art",
+        "artwork",
+        "artwork_graphics",
+        "covers",
+        "digital_art",
+        "drawings",
+        "graphics",
+        "illustrations",
+        "posters",
+    },
+    "events_performances": {
+        "concerts",
+        "event_photos",
+        "events",
+        "events_performances",
+        "live_events",
+        "live_performances",
+        "performances",
+        "stage",
+        "stage_performances",
+    },
+    "sports_action": {
+        "action_sports",
+        "athletics",
+        "combat_sports",
+        "motorsport",
+        "motorsports",
+        "racing",
+        "sports",
+        "sports_action",
+    },
+    "vehicle_photography": {
+        "auto_photos",
+        "automotive",
+        "car_photos",
+        "cars",
+        "vehicle_photos",
+        "vehicle_photography",
+        "vehicles",
+    },
+    "nature_landscapes": {
+        "landscape_photos",
+        "landscapes",
+        "nature",
+        "nature_landscapes",
+        "outdoor_nature",
+        "wildlife",
+    },
+    "architecture_places": {
+        "architecture",
+        "architecture_places",
+        "buildings",
+        "cityscapes",
+        "places",
+        "urban_photos",
+    },
+    "object_reference": {
+        "gear_photos",
+        "objects",
+        "object_reference",
+        "product_photos",
+        "reference_objects",
+        "still_life",
+        "things",
+    },
+    "food_lifestyle": {
+        "drink_photos",
+        "food",
+        "food_drink",
+        "food_lifestyle",
+        "food_photos",
+        "restaurant_photos",
+    },
+    "reference_images": {
+        "reference",
+        "reference_images",
+        "visual_reference",
+        "web_reference",
+    },
+}
+
+ROOT_BY_SYNONYM = {
+    synonym: root
+    for root, synonyms in ROOT_SYNONYMS.items()
+    for synonym in synonyms | {root}
+}
+
+# Leaf names must contain at least one of these tokens unless the path is an
+# existing album explicitly allowed by the user. This blocks subject-only leafs
+# such as dog_naps, porsche, guitars, etc.
+STYLE_TOKENS = {
+    "ad",
+    "ads",
+    "adult",
+    "album",
+    "animation",
+    "anime",
+    "architecture",
+    "art",
+    "artwork",
+    "candid",
+    "cartoon",
+    "closeup",
+    "closeups",
+    "comic",
+    "concert",
+    "concerts",
+    "cover",
+    "covers",
+    "digital",
+    "document",
+    "documents",
+    "domestic",
+    "drawing",
+    "drawings",
+    "event",
+    "events",
+    "explicit",
+    "family",
+    "field",
+    "film",
+    "food",
+    "gear",
+    "graphic",
+    "graphics",
+    "illustration",
+    "illustrations",
+    "indoor",
+    "indoors",
+    "landscape",
+    "landscapes",
+    "live",
+    "macro",
+    "media",
+    "meme",
+    "memes",
+    "motorsport",
+    "movie",
+    "nature",
+    "night",
+    "object",
+    "objects",
+    "outdoor",
+    "outdoors",
+    "performance",
+    "performances",
+    "pet",
+    "pets",
+    "photo",
+    "photographic",
+    "photography",
+    "photos",
+    "portrait",
+    "portraits",
+    "poster",
+    "posters",
+    "product",
+    "racing",
+    "reference",
+    "road",
+    "scan",
+    "scanned",
+    "scans",
+    "screen",
+    "screenshot",
+    "screenshots",
+    "snapshot",
+    "snapshots",
+    "sports",
+    "stage",
+    "still",
+    "stills",
+    "studio",
+    "travel",
+    "tv",
+    "ui",
+    "urban",
+    "vehicle",
+    "vehicles",
+    "wildlife",
+}
+
+# Subject-specific terms are allowed as metadata keywords, but not as the whole
+# album concept. A path can include one of these only if it also has style tokens.
+SUBJECT_ONLY_TERMS = {
+    "audi",
+    "bird",
+    "birds",
+    "bmw",
+    "cat",
+    "cats",
+    "chevy",
+    "child",
+    "children",
+    "dog",
+    "dogs",
+    "drums",
+    "eagle",
+    "eagles",
+    "fender",
+    "ferrari",
+    "gibson",
+    "guitar",
+    "guitars",
+    "hawk",
+    "hawks",
+    "honda",
+    "kitten",
+    "kittens",
+    "lamborghini",
+    "man",
+    "men",
+    "mustang",
+    "person",
+    "people",
+    "porsche",
+    "puppy",
+    "puppies",
+    "toyota",
+    "woman",
+    "women",
+}
+
+BROAD_BAD_LEAFS = {
+    "archive",
+    "archives",
+    "assorted",
+    "dump",
+    "general",
+    "image",
+    "images",
+    "internet",
+    "library",
+    "media",
+    "misc",
+    "miscellaneous",
+    "mixed",
+    "other",
+    "photo",
+    "photos",
+    "pictures",
+    "random",
+    "stuff",
+    "things",
+    "uncategorized",
+    "unknown",
+    "unsorted",
+    "web",
+}
+
+SYSTEM_PROMPT = (
+    "You are a photo-library album organizer. Return only valid JSON matching "
+    "the requested schema. Organize by media type, capture context, and visual "
+    "style. Do not create narrow subject-only folders."
+)
+
+RESPONSE_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "folder_action",
+        "existing_album_id",
+        "album_path",
+        "confidence",
+        "reason",
+        "album_traits",
+        "metadata",
+    ],
+    "properties": {
+        "folder_action": {
+            "type": "string",
+            "enum": ["reuse_existing", "create_new", "review"],
+            "description": (
+                "reuse_existing = strong fit to an existing album; "
+                "create_new = create a practical album-level folder; "
+                "review = corrupt, blank, unsafe to classify, or genuinely ambiguous."
+            ),
+        },
+        "existing_album_id": {
+            "type": "string",
+            "description": "Album id such as a001 when reusing an existing album; otherwise empty string.",
+        },
+        "album_path": {
+            "type": "string",
+            "description": (
+                "Album-level snake_case path relative to the base directory, usually two segments. "
+                "Must describe media/capture/style, not a single object, breed, person, brand, or model."
+            ),
+        },
+        "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+        "reason": {"type": "string"},
+        "album_traits": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["media_kind", "capture_context", "visual_style", "source_type"],
+            "properties": {
+                "media_kind": {"type": "string", "description": "photo, screenshot, scan, cartoon_still, artwork, adult_explicit, etc."},
+                "capture_context": {"type": "string", "description": "domestic, outdoor racing, studio, stage, software UI, scanned paperwork, etc."},
+                "visual_style": {"type": "string", "description": "candid snapshot, professional portrait, screen still, product/reference photo, etc."},
+                "source_type": {"type": "string", "description": "camera_personal, web_saved, screen_capture, document_scan, unknown, etc."},
+            },
+        },
+        "metadata": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["description", "keywords"],
+            "properties": {
+                "description": {"type": "string"},
+                "keywords": {"type": "array", "items": {"type": "string"}},
+            },
+        },
+    },
+}
+
+TAG_SYSTEM_PROMPT = (
+    "You are an image metadata tagger for a photo library. Return only valid JSON "
+    "matching the requested schema. Produce rich, specific, multi-dimensional metadata "
+    "for search and filtering. Do not choose a destination folder and do not bucket the "
+    "image; describe and tag it instead."
+)
+
+TAG_RESPONSE_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "description",
+        "primary_label",
+        "keywords",
+        "hierarchical_subject",
+        "traits",
+        "content_flags",
+        "confidence",
+        "reason",
+    ],
+    "properties": {
+        "description": {
+            "type": "string",
+            "description": "One concise sentence describing the visible content of the image.",
+        },
+        "primary_label": {
+            "type": "string",
+            "description": "A short snake_case label for the dominant media/style, e.g. live_concert, studio_portrait, software_screenshot, scanned_document, cartoon_still, parked_vehicle, landscape_nature, family_candid, adult_explicit.",
+        },
+        "keywords": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Many specific searchable terms: visible objects, people, brands, species, breeds, places, text, colors, mood, style, and context. Prefer concrete nouns over generic buckets.",
+        },
+        "hierarchical_subject": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "One or more section/subcategory paths using snake_case, for DAM browsing. Use a canonical section as the top segment (personal_photos, adult_explicit, screen_media, software_screenshots, documents_scans, artwork_graphics, events_performances, sports_action, vehicle_photography, nature_landscapes, architecture_places, object_reference, food_lifestyle, reference_images) followed by a style/context subcategory. An image may belong to several hierarchies.",
+        },
+        "traits": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["media_kind", "capture_context", "visual_style", "source_type"],
+            "properties": {
+                "media_kind": {"type": "string", "description": "photo, screenshot, scan, cartoon_still, movie_tv_still, artwork, adult_explicit, document, etc."},
+                "capture_context": {"type": "string", "description": "domestic, outdoor, race_track, studio, stage, software_ui, document, etc."},
+                "visual_style": {"type": "string", "description": "candid_snapshot, professional_portrait, screen_still, product_reference_photo, action_photo, etc."},
+                "source_type": {"type": "string", "description": "camera_personal, web_saved, screen_capture, document_scan, unknown, etc."},
+            },
+        },
+        "content_flags": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": [
+                "is_explicit",
+                "is_screenshot",
+                "is_document",
+                "is_artwork",
+                "is_screen_media",
+                "is_low_quality",
+                "is_meme_or_ad",
+            ],
+            "properties": {
+                "is_explicit": {"type": "boolean"},
+                "is_screenshot": {"type": "boolean"},
+                "is_document": {"type": "boolean"},
+                "is_artwork": {"type": "boolean"},
+                "is_screen_media": {"type": "boolean"},
+                "is_low_quality": {"type": "boolean"},
+                "is_meme_or_ad": {"type": "boolean"},
+            },
+        },
+        "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+        "reason": {"type": "string", "description": "Brief visual explanation supporting the tags."},
+    },
+}
+
 
 @dataclass(frozen=True)
-class Classification:
-    category: str
-    confidence: float
-    reason: str
-    metadata: dict[str, Any]
-    raw_category: str = ""
-    raw_response: str = ""
+class ExistingAlbum:
+    album_id: str
+    path: Path
+    relative_path: str
+    slug_path: str
+    image_count: int
+    eligible: bool
+    reason: str = ""
+    source_root: str = ""
+
+
+@dataclass(frozen=True)
+class FolderCatalog:
+    albums: dict[str, ExistingAlbum]
+    by_slug_path: dict[str, ExistingAlbum]
+    all_existing_paths: set[Path]
+    album_roots_to_skip: set[Path]
+    source_roots: set[Path]
+    omitted: list[ExistingAlbum]
 
 
 @dataclass(frozen=True)
@@ -137,6 +636,40 @@ class PreparedImage:
     mime_type: str
     image_b64: str
     brightness: float
+
+
+@dataclass(frozen=True)
+class Classification:
+    target_relative_path: str
+    confidence: float
+    reason: str
+    metadata: dict[str, Any]
+    album_traits: dict[str, str]
+    folder_action: str = "create_new"
+    existing_album_id: str = ""
+    raw_album_path: str = ""
+    raw_response: str = ""
+    validation_error: str = ""
+
+
+@dataclass(frozen=True)
+class SidecarResult:
+    path: Path | None
+    kind: str
+
+
+@dataclass(frozen=True)
+class TagResult:
+    description: str
+    primary_label: str
+    keywords: list[str]
+    hierarchical_subject: list[str]
+    traits: dict[str, str]
+    content_flags: dict[str, bool]
+    confidence: float
+    reason: str
+    raw_response: str = ""
+    validation_error: str = ""
 
 
 def path_is_relative_to(path: Path, parent: Path) -> bool:
@@ -147,42 +680,532 @@ def path_is_relative_to(path: Path, parent: Path) -> bool:
     return True
 
 
-def iter_images(
-    directory: Path,
-    recursive: bool,
-    excluded_roots: Iterable[Path] = (),
-) -> Iterable[Path]:
+def is_hidden_or_special_dir(path: Path) -> bool:
+    return path.name.startswith(".") or path.name.startswith("__")
+
+
+def relative_posix(path: Path, base_directory: Path) -> str:
+    return path.resolve().relative_to(base_directory.resolve()).as_posix()
+
+
+def slugify_segment(text: str, *, max_chars: int) -> str:
+    normalized = text.strip().lower().replace("-", "_").replace(" ", "_")
+    normalized = CATEGORY_SLUG_PATTERN.sub("_", normalized)
+    normalized = re.sub(r"_+", "_", normalized).strip("_")
+    if max_chars > 0:
+        normalized = normalized[:max_chars].strip("_")
+    return normalized
+
+
+def normalize_folder_path(raw_path: str, *, max_depth: int, max_segment_chars: int) -> tuple[str, str | None]:
+    candidate = str(raw_path or "").strip()
+    if not candidate:
+        return "", "folder path is empty"
+    if "\x00" in candidate:
+        return "", "folder path contains a NUL byte"
+    if candidate.startswith(("/", "~")):
+        return "", "absolute and home-relative paths are not allowed"
+    if re.match(r"^[A-Za-z]:", candidate):
+        return "", "drive-qualified paths are not allowed"
+
+    candidate = candidate.replace("\\", "/")
+    while candidate.startswith("./"):
+        candidate = candidate[2:]
+    pure = PurePosixPath(candidate)
+    parts: list[str] = []
+    for part in pure.parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return "", "parent-directory traversal is not allowed"
+        if part.startswith(".") or part.startswith("__"):
+            return "", "hidden and special folders are not allowed"
+        slug = slugify_segment(part, max_chars=max_segment_chars)
+        if not slug:
+            return "", f"folder segment {part!r} normalizes to an empty value"
+        parts.append(slug)
+
+    if not parts:
+        return "", "folder path has no usable segments"
+    if len(parts) > max_depth:
+        return "", f"folder path is too deep; max depth is {max_depth}"
+    return "/".join(parts), None
+
+
+def canonicalize_album_path(path: str) -> str:
+    parts = [part for part in path.split("/") if part]
+    if not parts:
+        return path
+    root = ROOT_BY_SYNONYM.get(parts[0], parts[0])
+    if root in CANONICAL_ROOTS:
+        parts[0] = root
+    return "/".join(parts)
+
+
+def text_blob(*values: Any) -> str:
+    fragments: list[str] = []
+    for value in values:
+        if isinstance(value, str):
+            fragments.append(value)
+        elif isinstance(value, dict):
+            fragments.extend(str(v) for v in value.values() if isinstance(v, str))
+        elif isinstance(value, list):
+            fragments.extend(str(v) for v in value if isinstance(v, str))
+    return " ".join(fragments).replace("_", " ").lower()
+
+
+def tokens_for_path(path: str) -> list[str]:
+    return [token for token in re.split(r"[_/]+", path.lower()) if token]
+
+
+def album_path_policy_reason(path: str, *, allow_source_parent: bool = False) -> str | None:
+    parts = [part for part in path.split("/") if part]
+    if not parts:
+        return "album path is empty"
+
+    if parts[0] in SOURCE_CONTAINER_TERMS and not allow_source_parent:
+        return f"top-level folder {parts[0]!r} is a source/container, not an album section"
+
+    root = ROOT_BY_SYNONYM.get(parts[0], parts[0])
+    if len(parts) == 1:
+        # Existing folders named family, screenshots, art, etc. can be useful albums,
+        # but new paths should usually be two segments. This is enforced in
+        # validate_model_decision; policy here only catches source/generic/specific junk.
+        leaf = parts[0]
+    else:
+        leaf = parts[-1]
+
+    if leaf in BROAD_BAD_LEAFS:
+        return f"album leaf {leaf!r} is too broad"
+    if len(leaf) < 3:
+        return "album leaf is too short"
+
+    all_tokens = tokens_for_path(path)
+    leaf_tokens = [token for token in leaf.split("_") if token]
+    has_style_token = any(token in STYLE_TOKENS for token in all_tokens)
+    subject_tokens = [token for token in leaf_tokens if token in SUBJECT_ONLY_TERMS]
+
+    if leaf in SUBJECT_ONLY_TERMS:
+        return f"album leaf {leaf!r} is subject-only; keep it as metadata, not a folder"
+    if subject_tokens and not has_style_token:
+        return f"album leaf {leaf!r} is subject-specific without capture/style terms"
+    if not has_style_token and root not in CANONICAL_ROOTS:
+        return "album path lacks media/capture/style terms"
+    if len(parts) > 1 and parts[0] not in CANONICAL_ROOTS and parts[0] not in ROOT_BY_SYNONYM:
+        return f"top-level folder {parts[0]!r} is not a recognized library section"
+    return None
+
+
+def is_probably_source_root(slug_path: str) -> bool:
+    parts = [part for part in slug_path.split("/") if part]
+    return len(parts) == 1 and parts[0] in SOURCE_CONTAINER_TERMS
+
+
+def is_subject_micro_album(slug_path: str) -> bool:
+    parts = [part for part in slug_path.split("/") if part]
+    if not parts:
+        return True
+    leaf = parts[-1]
+    leaf_tokens = [token for token in leaf.split("_") if token]
+    if leaf in SUBJECT_ONLY_TERMS:
+        return True
+    if leaf_tokens and any(token in SUBJECT_ONLY_TERMS for token in leaf_tokens) and not any(token in STYLE_TOKENS for token in leaf_tokens):
+        return True
+    # Typical failure names from over-specific object/scene classification.
+    micro_state_terms = {"nap", "naps", "sleeping", "sitting", "standing", "couch", "sofa", "car", "blanket"}
+    if any(token in SUBJECT_ONLY_TERMS for token in leaf_tokens) and any(token in micro_state_terms for token in leaf_tokens):
+        return True
+    return False
+
+
+def sanitize_filename(name: str) -> str:
+    clean = FILENAME_SAFE_PATTERN.sub("_", name).strip(" ._")
+    return clean or f"image_{uuid.uuid4().hex}"
+
+
+def count_images_shallow(directory: Path) -> int:
+    try:
+        return sum(
+            1
+            for child in directory.iterdir()
+            if child.is_file() and child.suffix.lower() in IMAGE_EXTENSIONS
+        )
+    except OSError:
+        return 0
+
+
+def build_managed_roots(
+    base_directory: Path,
+    *,
+    review_folder: str,
+    duplicates_folder: str,
+    no_content_folder: str,
+    corrupt_folder: str,
+    uncertain_folder: str,
+) -> set[Path]:
+    roots = {
+        base_directory / CLASSIFICATIONS_DIR,
+        base_directory / review_folder,
+        base_directory / duplicates_folder,
+        base_directory / no_content_folder,
+        base_directory / corrupt_folder,
+        base_directory / uncertain_folder,
+    }
+    return {root.resolve() for root in roots}
+
+
+def is_managed_path(path: Path, managed_roots: Iterable[Path]) -> bool:
+    return any(path_is_relative_to(path, root) for root in managed_roots)
+
+
+def collect_existing_albums(
+    base_directory: Path,
+    *,
+    max_depth: int,
+    max_segment_chars: int,
+    managed_roots: Iterable[Path],
+    include_subject_albums: bool,
+    include_source_roots_as_albums: bool,
+) -> FolderCatalog:
+    managed_roots = {root.resolve() for root in managed_roots}
+    candidates: list[Path] = []
+    all_existing_paths: set[Path] = set()
+    source_roots: set[Path] = set()
+
+    def should_descend(path: Path) -> bool:
+        if is_hidden_or_special_dir(path):
+            return False
+        if path.name in MANAGED_TOP_LEVEL_NAMES:
+            return False
+        if is_managed_path(path, managed_roots):
+            return False
+        return True
+
+    for current_dir, dirnames, _filenames in os.walk(base_directory):
+        current_path = Path(current_dir)
+        try:
+            rel_parts = current_path.resolve().relative_to(base_directory.resolve()).parts
+        except ValueError:
+            dirnames[:] = []
+            continue
+
+        current_depth = len(rel_parts)
+        if current_depth >= max_depth:
+            dirnames[:] = []
+            continue
+
+        kept: list[str] = []
+        for dirname in sorted(dirnames, key=str.lower):
+            child = current_path / dirname
+            if not should_descend(child):
+                continue
+            kept.append(dirname)
+            resolved_child = child.resolve()
+            all_existing_paths.add(resolved_child)
+            candidates.append(child)
+            child_rel = relative_posix(child, base_directory)
+            child_slug, _ = normalize_folder_path(
+                child_rel,
+                max_depth=max_depth,
+                max_segment_chars=max_segment_chars,
+            )
+            if is_probably_source_root(child_slug):
+                source_roots.add(resolved_child)
+        dirnames[:] = kept
+
+    albums: dict[str, ExistingAlbum] = {}
+    by_slug_path: dict[str, ExistingAlbum] = {}
+    omitted: list[ExistingAlbum] = []
+    album_roots_to_skip: set[Path] = set()
+    album_index = 1
+    omitted_index = 1
+
+    for path in sorted(set(candidates), key=lambda p: relative_posix(p, base_directory).lower()):
+        relative_path = relative_posix(path, base_directory)
+        slug_path, error = normalize_folder_path(
+            relative_path,
+            max_depth=max_depth,
+            max_segment_chars=max_segment_chars,
+        )
+        if error:
+            omitted.append(
+                ExistingAlbum(
+                    album_id=f"x{omitted_index:03d}",
+                    path=path,
+                    relative_path=relative_path,
+                    slug_path=relative_path,
+                    image_count=count_images_shallow(path),
+                    eligible=False,
+                    reason=error,
+                )
+            )
+            omitted_index += 1
+            continue
+
+        parts = [part for part in slug_path.split("/") if part]
+        source_root = parts[0] if parts and parts[0] in SOURCE_CONTAINER_TERMS else ""
+        reason = album_path_policy_reason(slug_path, allow_source_parent=include_source_roots_as_albums)
+        if len(parts) == 1 and parts[0] in CANONICAL_ROOTS:
+            reason = "library section root; create/reuse a more specific child album instead"
+        elif is_probably_source_root(slug_path) and not include_source_roots_as_albums:
+            reason = "source/container root; scanable input, not a destination album"
+        elif is_subject_micro_album(slug_path) and not include_subject_albums:
+            reason = "legacy subject/micro-scene folder; omitted so it does not attract new files"
+
+        image_count = count_images_shallow(path)
+        if reason:
+            omitted.append(
+                ExistingAlbum(
+                    album_id=f"x{omitted_index:03d}",
+                    path=path,
+                    relative_path=relative_path,
+                    slug_path=slug_path,
+                    image_count=image_count,
+                    eligible=False,
+                    reason=reason,
+                    source_root=source_root,
+                )
+            )
+            omitted_index += 1
+            continue
+
+        album_id = f"a{album_index:03d}"
+        album = ExistingAlbum(
+            album_id=album_id,
+            path=path,
+            relative_path=relative_path,
+            slug_path=slug_path,
+            image_count=image_count,
+            eligible=True,
+            source_root=source_root,
+        )
+        albums[album_id] = album
+        by_slug_path.setdefault(slug_path, album)
+        album_roots_to_skip.add(path.resolve())
+        album_index += 1
+
+    return FolderCatalog(
+        albums=albums,
+        by_slug_path=by_slug_path,
+        all_existing_paths=all_existing_paths,
+        album_roots_to_skip=album_roots_to_skip,
+        source_roots=source_roots,
+        omitted=omitted,
+    )
+
+
+def format_existing_album_prompt(catalog: FolderCatalog, *, max_items: int) -> str:
+    if not catalog.albums:
+        return (
+            "Existing album catalog: none eligible. "
+            f"{len(catalog.omitted)} source/container/legacy-subject folder(s) are not destination albums."
+        )
+
+    lines = [
+        "Existing album catalog. Reuse one only when it is a strong match by media type, capture context, and visual style:",
+        "Do not choose an album only because it shares an object, animal, car make, instrument, or brand.",
+    ]
+    albums = sorted(catalog.albums.values(), key=lambda album: album.relative_path.lower())
+    for album in albums[:max_items]:
+        count = f", images={album.image_count}" if album.image_count else ""
+        source = f", source_root={album.source_root}" if album.source_root else ""
+        lines.append(f"- {album.album_id}: {album.relative_path} (slug_path={album.slug_path}{count}{source})")
+    if len(albums) > max_items:
+        lines.append(f"- ... {len(albums) - max_items} more album(s) omitted from prompt")
+    if catalog.omitted:
+        examples = ", ".join(f"{album.relative_path} [{album.reason}]" for album in catalog.omitted[:8])
+        suffix = "" if len(catalog.omitted) <= 8 else f", ... +{len(catalog.omitted) - 8} more"
+        lines.append(
+            f"Not destination albums: {examples}{suffix}. Do not create new folders under these omitted roots."
+        )
+    return "\n".join(lines)
+
+
+def infer_source_context(path: Path, base_directory: Path, catalog: FolderCatalog) -> str:
+    try:
+        rel = relative_posix(path, base_directory)
+    except ValueError:
+        return "outside_base"
+    first = rel.split("/", 1)[0]
+    slug_first = slugify_segment(first, max_chars=64)
+    if slug_first in SOURCE_CONTAINER_TERMS:
+        return f"source_container:{slug_first}"
+    if any(path_is_relative_to(path, root) for root in catalog.source_roots):
+        return "source_container_descendant"
+    if path.parent.resolve() == base_directory.resolve():
+        return "top_level_import"
+    return "nested_folder"
+
+
+def build_classification_prompt(
+    *,
+    source_relative_path: str,
+    source_context: str,
+    catalog: FolderCatalog,
+    catalog_prompt_limit: int,
+    max_new_depth: int,
+) -> str:
+    album_prompt = format_existing_album_prompt(catalog, max_items=catalog_prompt_limit)
+    return f"""
+Organize this image into a photo-library album.
+
+Source path context: {source_relative_path}
+Source-folder context: {source_context}
+Use source path only as weak evidence for source type. Never use a source/container folder such as Internet, Downloads, Imports, Saved, Photos, Library, or Wrong Extension as a destination parent.
+
+{album_prompt}
+
+Core album rule:
+- Folder paths must describe the kind/style/context of image, not the exact object or brand.
+- Good album basis: family/domestic snapshot, adult explicit photo, cartoon still, TV/movie still, software screenshot, scanned document, live stage photo, outdoor motorsport action, studio portrait, landscape photo, product/reference photo.
+- Bad album basis: dog, dog_naps, dog_on_couch, cat, guitar, gibson_guitars, porsche, porsche_911, person_name, random object.
+- Object/brand/species details belong in metadata.keywords, not in the folder path.
+
+Decision policy:
+1. If an existing album has the same media type + capture context + visual style, return folder_action="reuse_existing" and its existing_album_id.
+2. Otherwise return folder_action="create_new" with a practical album path, usually exactly two snake_case segments.
+3. Use folder_action="review" only for blank/corrupt/unsafe-to-classify/genuinely ambiguous images. Do not send normal photos to review merely because no existing folder fits.
+
+Preferred stable top-level sections, used for consistency rather than fixed content categories:
+- personal_photos: real-life camera/candid/domestic/family/travel/pet/portrait snapshots.
+- adult_explicit: nudity, pornography, or explicit sexual images.
+- screen_media: movie, TV, anime, cartoon, streaming, meme, or video stills.
+- software_screenshots: software UI, phone/computer screenshots, terminal/code/editor captures.
+- documents_scans: receipts, forms, IDs, scanned paperwork, photographed documents.
+- artwork_graphics: drawings, album covers, posters, digital art, illustrations, graphic design.
+- events_performances: concerts, live stage performances, public events.
+- sports_action: field/court/combat/race-track/action sports, including outdoor motorsport.
+- vehicle_photography: parked vehicles, automotive detail photos, non-racing vehicle photography.
+- nature_landscapes: landscapes, wildlife/nature photography, macro nature.
+- architecture_places: buildings, interiors, landmarks, city/street/place photography.
+- object_reference: product, gear, object, still-life, or reference photos.
+- food_lifestyle: food, drinks, restaurant/table lifestyle photos.
+- reference_images: general saved reference images when no stronger media/style section fits.
+
+Examples:
+- Dog sleeping on a couch -> personal_photos/domestic_pet_snapshots; keywords include dog, couch, blanket.
+- Dog inside a car -> personal_photos/domestic_pet_snapshots or personal_photos/travel_candid_snapshots; keywords include dog, car.
+- Family or friends in a living room -> personal_photos/family_candid_snapshots.
+- Adult pornography -> adult_explicit/photographic_porn.
+- Cartoon/anime frame -> screen_media/cartoon_animation_stills.
+- Movie/TV frame -> screen_media/movie_tv_stills.
+- Outdoor race-track car action -> sports_action/outdoor_motorsport.
+- Parked Porsche photo -> vehicle_photography/parked_vehicle_photos; keywords include Porsche if visible.
+- Guitar/amp/gear product image -> object_reference/music_gear_photos; keywords include guitar, amp, brand if visible.
+
+Path constraints:
+- Max new path depth: {max_new_depth}.
+- Prefer two segments: section/album_style.
+- Do not create paths under Internet, Downloads, Photos, Images, Library, Imports, Inbox, Saved, Web, or Wrong Extension.
+- Do not create subject-only folders. Add subject details to metadata.keywords.
+
+Return ONLY valid JSON in this exact shape:
+{{
+  "folder_action": "reuse_existing|create_new|review",
+  "existing_album_id": "a001 or empty string",
+  "album_path": "section/album_style or empty string",
+  "confidence": 0.90,
+  "reason": "brief visible-content explanation",
+  "album_traits": {{
+    "media_kind": "photo|screenshot|scan|cartoon_still|movie_tv_still|artwork|adult_explicit|unknown",
+    "capture_context": "domestic|outdoor|race_track|studio|stage|software_ui|document|etc",
+    "visual_style": "candid_snapshot|screen_still|product_reference_photo|studio_portrait|action_photo|etc",
+    "source_type": "camera_personal|web_saved|screen_capture|document_scan|unknown"
+  }},
+  "metadata": {{
+    "description": "one concise sentence describing visible content",
+    "keywords": ["specific", "searchable", "subject", "style", "terms"]
+  }}
+}}
+""".strip()
+
+
+def build_tag_prompt() -> str:
+    return """
+Tag this image with rich, specific, multi-dimensional metadata for search and filtering.
+Do not choose a destination folder. Do not bucket the image. Describe and tag it so a
+digital-asset manager can find it later via keyword and hierarchy search.
+
+Produce:
+- description: one concise sentence of visible content.
+- primary_label: one short snake_case label for the dominant media/style.
+- keywords: as many specific searchable terms as apply. Include visible objects, people,
+  brands, species/breeds, places, landmarks, recognizable text, colors, mood, style,
+  and context. Prefer concrete nouns ("fender stratocaster", "golden retriever",
+"porsche 911", "kitchen", "sunset", "concert stage") over generic buckets ("car",
+"animal", "object"). Do not include generic terms like misc, other, unknown, image, photo.
+  Always use natural spacing for multi-word proper nouns such as band, album, or brand
+  names (write "A Perfect Circle", not "aperfectcircle"; "Fender Stratocaster", not
+"fenderstratocaster").
+- hierarchical_subject: one or more section/subcategory paths for browsing. Use one of
+  these canonical sections as the top segment:
+  personal_photos, adult_explicit, screen_media, software_screenshots, documents_scans,
+  artwork_graphics, events_performances, sports_action, vehicle_photography,
+  nature_landscapes, architecture_places, object_reference, food_lifestyle, reference_images.
+  Follow it with a style/context subcategory. An image may belong to several hierarchies
+  (e.g. a dog at a concert can be both personal_photos/pet_snapshots and
+  events_performances/live_audience).
+- traits: media_kind, capture_context, visual_style, source_type as snake_case values.
+- content_flags: booleans for is_explicit, is_screenshot, is_document, is_artwork,
+  is_screen_media, is_low_quality, is_meme_or_ad. Set false when not applicable.
+- confidence: how clearly the image matched your tags.
+- reason: brief visual justification.
+
+Return ONLY valid JSON in this exact shape. No markdown, no commentary:
+{{
+  "description": "one concise sentence",
+  "primary_label": "live_concert",
+  "keywords": ["specific", "searchable", "terms"],
+  "hierarchical_subject": ["events_performances/live_stage", "personal_photos/concert_audience"],
+  "traits": {{
+    "media_kind": "photo",
+    "capture_context": "stage",
+    "visual_style": "candid_snapshot",
+    "source_type": "camera_personal"
+  }},
+  "content_flags": {{
+    "is_explicit": false,
+    "is_screenshot": false,
+    "is_document": false,
+    "is_artwork": false,
+    "is_screen_media": false,
+    "is_low_quality": false,
+    "is_meme_or_ad": false
+  }},
+  "confidence": 0.9,
+  "reason": "brief explanation"
+}}
+""".strip()
+
+
+def describe_scan(directory: Path, recursive: bool, image_count: int) -> None:
+    scope = "recursively" if recursive else "top-level only"
+    print(f"lm-sort-images {SCRIPT_VERSION}")
+    print(f"Scanning {directory} ({scope}); found {image_count} image(s) to process.")
+    if image_count == 0 and not recursive:
+        print("No top-level images found. If your images are in subfolders, rerun with --recursive.")
+
+
+def iter_images(directory: Path, recursive: bool, excluded_roots: Iterable[Path] = ()) -> Iterable[Path]:
     excluded = [root.resolve() for root in excluded_roots if root.exists()]
     if recursive:
         for current_dir, dirnames, filenames in os.walk(directory):
             current_path = Path(current_dir)
             dirnames[:] = [
                 dirname
-                for dirname in dirnames
-                if not any(path_is_relative_to(current_path / dirname, root) for root in excluded)
+                for dirname in sorted(dirnames, key=str.lower)
+                if not is_hidden_or_special_dir(current_path / dirname)
+                and not any(path_is_relative_to(current_path / dirname, root) for root in excluded)
             ]
-            for filename in filenames:
+            for filename in sorted(filenames, key=str.lower):
                 path = current_path / filename
-                if path.suffix.lower() in IMAGE_EXTENSIONS:
+                if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS:
                     yield path
         return
 
-    for path in directory.iterdir():
+    for path in sorted(directory.iterdir(), key=lambda p: p.name.lower()):
         if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS:
             yield path
-
-
-def describe_scan(directory: Path, recursive: bool, image_count: int) -> None:
-    scope = "recursively" if recursive else "top-level only"
-    print(f"lm-sort-images {SCRIPT_VERSION}")
-    print(f"Scanning {directory} ({scope}); found {image_count} image(s).")
-    if image_count == 0 and not recursive:
-        print("No top-level images found. If your images are in subfolders, rerun with --recursive.")
-
-
-def image_is_too_dark(image: Image.Image, threshold: float) -> bool:
-    grayscale = image.convert("L")
-    return float(ImageStat.Stat(grayscale).mean[0]) < threshold
 
 
 def encode_resized_image(path: Path, max_side: int) -> PreparedImage:
@@ -191,124 +1214,17 @@ def encode_resized_image(path: Path, max_side: int) -> PreparedImage:
             image.load()
             image = image.convert("RGB")
             brightness = float(ImageStat.Stat(image.convert("L")).mean[0])
-
             image.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
             output = io.BytesIO()
             image.save(output, format="JPEG", quality=JPEG_QUALITY, optimize=True)
     except (OSError, UnidentifiedImageError) as exc:
         raise RuntimeError(f"could not open image: {exc}") from exc
 
-    encoded = base64.b64encode(output.getvalue()).decode("ascii")
     return PreparedImage(
         mime_type="image/jpeg",
-        image_b64=encoded,
+        image_b64=base64.b64encode(output.getvalue()).decode("ascii"),
         brightness=brightness,
     )
-
-
-def classify_image(
-    image_b64: str,
-    mime_type: str,
-    *,
-    available_directories: dict[str, Path],
-    model: str,
-    endpoint: str,
-    max_tokens: int,
-    timeout: int,
-    debug_model_output: bool,
-) -> Classification:
-    base_prompt = build_classification_prompt(available_directories)
-    retry_prompt = """
-
-Your previous response used an invalid generic category. You must choose a concrete
-predefined category, an existing folder category, or a specific new snake_case category
-based on the visible image. Do not refuse classification.
-""".rstrip()
-
-    last_result = Classification(
-        category="",
-        confidence=0,
-        reason="Model did not return a usable category.",
-        metadata={},
-    )
-    for attempt in range(2):
-        prompt = base_prompt if attempt == 0 else f"{base_prompt}{retry_prompt}"
-        payload = {
-            "model": model,
-            "temperature": 0,
-            "max_tokens": max_tokens,
-            "stream": False,
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "image_classification",
-                    "strict": True,
-                    "schema": RESPONSE_SCHEMA,
-                },
-            },
-            "messages": [
-                {
-                    "role": "system",
-                    "content": SYSTEM_PROMPT,
-                },
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt},
-                        {
-                            "type": "image_url",
-                            "image_url": {
-                                "url": f"data:{mime_type};base64,{image_b64}",
-                            },
-                        },
-                    ],
-                },
-            ],
-        }
-
-        response = requests.post(endpoint, json=payload, timeout=timeout)
-        if not response.ok:
-            body = response.text.strip()
-            if len(body) > 1200:
-                body = body[:1200] + "..."
-            raise RuntimeError(
-                f"LM Studio returned HTTP {response.status_code}: {body or response.reason}"
-            )
-        data = response.json()
-        message = data["choices"][0].get("message", {})
-        content = extract_message_text(message)
-        raw_response = content or json.dumps(message, sort_keys=True)
-
-        parsed = parse_json_object(content)
-        raw_category = str(parsed.get("category", "")).strip()
-        category = normalize_category(raw_category)
-
-        try:
-            confidence = float(parsed.get("confidence", 0))
-        except (TypeError, ValueError):
-            confidence = 0
-
-        reason = str(parsed.get("reason", "")).strip()
-        metadata = parsed.get("metadata", {})
-        if not isinstance(metadata, dict):
-            metadata = {}
-        last_result = Classification(
-            category=category,
-            confidence=confidence,
-            reason=reason or "Model did not provide a reason.",
-            metadata=metadata,
-            raw_category=raw_category,
-            raw_response=raw_response,
-        )
-        if debug_model_output:
-            print(
-                f"MODEL attempt={attempt + 1} raw_category={raw_category!r} "
-                f"normalized={category!r} confidence={confidence:.2f}: {raw_response}"
-            )
-        if category:
-            return last_result
-
-    return last_result
 
 
 def extract_message_text(message: dict[str, Any]) -> str:
@@ -327,196 +1243,567 @@ def extract_message_text(message: dict[str, Any]) -> str:
         joined = "\n".join(part for part in parts if part.strip()).strip()
         if joined:
             return joined
-
-    for key in ("reasoning_content", "reasoning", "analysis", "tool_calls"):
+    for key in ("reasoning_content", "reasoning", "analysis"):
         value = message.get(key)
         if isinstance(value, str) and value.strip():
             return value.strip()
     return ""
 
 
-def build_classification_prompt(available_directories: dict[str, Path]) -> str:
-    available_directory_prompt = format_available_directory_prompt(available_directories)
-    return f"""
-Classify this image into exactly one category based on the strict visual rules below.
-Prefer an existing folder category or predefined category when it fits. If none fits
-well, return a short new snake_case category name instead of forcing the image into
-the wrong category.
-
-{available_directory_prompt}
-
-Predefined categories:
-
-- adult:
-  Adult-oriented imagery, nudity, pornography, sexually suggestive imagery, lingerie, and fetish imagery.
-
-- live_concerts:
-  Live stage performances, concert crowds, musicians performing on stage with heavy contrast or stadium lighting.
-
-- musician_portraits:
-  Promotional photos, backstage shots, or studio portraits of musical artists and bands (e.g., rock/metal bands, rap artists).
-
-- music_instruments:
-  Photographs where the primary subject is musical gear. Guitars, basses, drum kits, keyboards, amplifiers, effects pedals, and recording equipment.
-
-- combat_sports:
-  Action shots or promotional images for MMA, boxing, or martial arts. Includes visual signatures like the octagon, ring ropes, fight gloves, and athletic gear.
-
-- professional_portrait:
-  High-quality studio headshots, modeling photos, or professional portraits (especially of women) not in a casual or family setting.
-
-- family:
-  Casual photographs of family members, children, or family gatherings in domestic indoor or outdoor settings.
-
-- personal_people:
-  Everyday snapshots or street photography focusing on people that do not fit the strict visual profile of professional portraits or family gatherings.
-
-- landscapes_nature:
-  Organic, non-human environments. Skies, trees, wildlife, landscapes, nature photography, and macro shots of plants.
-
-- software_screenshots:
-  Images of computer or phone screens. Software UIs, desktop captures, mobile apps, web browsers, code editors, and OS windows.
-
-- diagrams_charts:
-  High-contrast, line-and-text-heavy graphics. Flowcharts, architecture diagrams, wireframes, and system infographics.
-
-- art:
-  Album covers, Movie covers, Music Promotional Art, Movie/Music Posters, Non-photographic imagery. Pencil sketches, digital drawings, comic panels, album cover artwork, stylized posters, and computer animations.
-
-- stills:
-  TV/movie stills, streaming thumbnails, anime/cartoon screenshots
-
-- corrupt:
-  Large fragments of pure grey, images that contain fragemented color blacks with no content or missing content
-
-- no_content:
-  Blank, nearly all-black, nearly all-white, empty, or content-free images with no usable visible subject. These are stored with corrupt images.
-
-Decision Rules (Evaluate in order):
-1. If the image contains nudity or sexually explicit content, ALWAYS prioritize `adult`.
-2. If the image is a flowchart, architectural drawing, or wireframe, ALWAYS prioritize `diagrams_charts`.
-3. If the image is a software or operating system UI, ALWAYS prioritize `software_screenshots`.
-4. If the image is a digital drawing, painting, sketch, or album cover, ALWAYS prioritize `art`.
-5. If the image features MMA or combat sports, ALWAYS prioritize `combat_sports`.
-6. If the image features musicians performing on a stage, ALWAYS prioritize `live_concerts`.
-7. If the image is an official band photo or artist portrait, ALWAYS prioritize `musician_portraits`.
-8. If the image is musical equipment without a musician holding it, ALWAYS prioritize `music_instruments`.
-9. If the image is a studio headshot or professional modeling photo, ALWAYS prioritize `professional_portrait`.
-10. If the image is a movie still, TV screenshot, streaming thumbnail, anime/cartoon screenshot, meme, or ad, choose `stills`.
-11. If the image is a casual household or vacation photo, choose `family`, `personal_people`, or `landscapes_nature` based on the primary subject.
-12. If the image is blank, nearly all black, nearly all white, or has no usable visible subject, choose `no_content`.
-13. If no predefined category fits, choose a concise new snake_case category such as `vehicles`, `food_drink`, or `documents`.
-14. Do not return generic disposal, unclear, or catch-all categories; create a specific descriptive snake_case category instead.
-15. Include searchable metadata. Keywords should describe visible content, objects, people, text, style, and context.
-
-Return ONLY valid JSON in this exact format. Do not include markdown formatting or conversational text:
-{{
-  "category": "professional_portrait|family|adult|live_concerts|musician_portraits|music_instruments|combat_sports|landscapes_nature|personal_people|software_screenshots|diagrams_charts|art|stills|corrupt|no_content|new_specific_snake_case_category",
-  "confidence": 0.90,
-  "reason": "brief explanation",
-  "metadata": {{
-    "description": "one concise sentence describing visible content",
-    "keywords": ["specific", "searchable", "terms"]
-  }}
-}}
-""".strip()
-
-
-def parse_json_object(text: str) -> dict:
+def parse_json_object(text: str) -> dict[str, Any]:
     try:
-        return json.loads(text)
+        value = json.loads(text)
+        return value if isinstance(value, dict) else {}
     except json.JSONDecodeError:
         start = text.find("{")
         end = text.rfind("}")
         if start == -1 or end == -1 or end <= start:
             return {}
         try:
-            return json.loads(text[start : end + 1])
+            value = json.loads(text[start : end + 1])
+            return value if isinstance(value, dict) else {}
         except json.JSONDecodeError:
             return {}
 
 
-def normalize_category(category: str) -> str:
-    normalized = category.strip().lower().replace("-", "_").replace(" ", "_")
-    normalized = CATEGORY_SLUG_PATTERN.sub("_", normalized)
-    normalized = re.sub(r"_+", "_", normalized).strip("_")
-    if normalized in GENERIC_CATEGORIES:
-        return ""
-    return normalized
+def clamp_confidence(value: Any) -> float:
+    try:
+        confidence = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return max(0.0, min(1.0, confidence))
 
 
-def configured_target_names() -> set[str]:
-    return {Path(target).name for target in CATEGORIES.values() if target is not None}
+def normalize_existing_album_id(value: Any) -> str:
+    album_id = str(value or "").strip().lower()
+    return album_id if EXISTING_ALBUM_ID_PATTERN.match(album_id) else ""
 
 
-def collect_available_directories(directory: Path) -> dict[str, Path]:
-    available: dict[str, Path] = {}
-    classifications_name = CLASSIFICATIONS_DIR.name
-    predefined_target_names = configured_target_names()
-    collisions: dict[str, list[Path]] = {}
-    for child in sorted(directory.iterdir(), key=lambda path: path.name.lower()):
-        if not child.is_dir() or child.name.startswith(".") or child.name.startswith("__"):
-            continue
-        if child.name == classifications_name:
-            continue
-        if child.name in predefined_target_names:
-            continue
+def clean_metadata(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        return {"description": "", "keywords": []}
+    description = value.get("description")
+    if not isinstance(description, str):
+        description = ""
+    raw_keywords = value.get("keywords")
+    keywords: list[str] = []
+    if isinstance(raw_keywords, list):
+        for keyword in raw_keywords:
+            if isinstance(keyword, str) and keyword.strip():
+                keywords.append(keyword.strip())
+    return {"description": description.strip(), "keywords": keywords[:40]}
 
-        category = normalize_category(child.name)
-        if category:
-            if category in available:
-                collisions.setdefault(category, [available[category]]).append(child)
-                continue
-            available[category] = child
 
-    for category, paths in collisions.items():
-        names = ", ".join(f"./{path.name}" for path in paths[1:])
-        print(
-            f"Warning: multiple folders normalize to category `{category}`; "
-            f"using ./{available[category].name} and ignoring {names}.",
-            file=sys.stderr,
+def clean_traits(value: Any) -> dict[str, str]:
+    defaults = {
+        "media_kind": "unknown",
+        "capture_context": "unknown",
+        "visual_style": "unknown",
+        "source_type": "unknown",
+    }
+    if not isinstance(value, dict):
+        return defaults
+    cleaned = dict(defaults)
+    for key in defaults:
+        raw = value.get(key)
+        if isinstance(raw, str) and raw.strip():
+            cleaned[key] = slugify_segment(raw, max_chars=64) or "unknown"
+    return cleaned
+
+
+def classification_for(
+    *,
+    target_relative_path: str,
+    confidence: float,
+    reason: str,
+    metadata: dict[str, Any] | None = None,
+    album_traits: dict[str, str] | None = None,
+    folder_action: str = "create_new",
+    existing_album_id: str = "",
+    raw_album_path: str = "",
+    raw_response: str = "",
+    validation_error: str = "",
+) -> Classification:
+    return Classification(
+        target_relative_path=target_relative_path,
+        confidence=confidence,
+        reason=reason,
+        metadata=metadata or {"description": reason, "keywords": []},
+        album_traits=album_traits or {
+            "media_kind": "unknown",
+            "capture_context": "unknown",
+            "visual_style": "unknown",
+            "source_type": "unknown",
+        },
+        folder_action=folder_action,
+        existing_album_id=existing_album_id,
+        raw_album_path=raw_album_path,
+        raw_response=raw_response,
+        validation_error=validation_error,
+    )
+
+
+def folder_for_uncertain(
+    reason: str,
+    *,
+    uncertain_folder: str,
+    confidence: float,
+    metadata: dict[str, Any] | None = None,
+    album_traits: dict[str, str] | None = None,
+    raw_response: str = "",
+    validation_error: str = "",
+) -> Classification:
+    return classification_for(
+        target_relative_path=uncertain_folder,
+        confidence=confidence,
+        reason=reason,
+        metadata=metadata or {"description": reason, "keywords": ["needs_review", "uncertain_album"]},
+        album_traits=album_traits,
+        folder_action="review",
+        raw_response=raw_response,
+        validation_error=validation_error,
+    )
+
+
+def contains_any(blob: str, terms: Iterable[str]) -> bool:
+    return any(term in blob for term in terms)
+
+
+def infer_fallback_album(
+    *,
+    metadata: dict[str, Any],
+    traits: dict[str, str],
+    raw_album_path: str,
+    source_context: str,
+) -> str:
+    keywords = metadata.get("keywords", [])
+    description = metadata.get("description", "")
+    blob = text_blob(description, keywords, traits, raw_album_path, source_context)
+
+    # Safety/medium-specific routes first.
+    if contains_any(blob, {"porn", "pornography", "nude", "nudity", "explicit", "sexual", "adult"}):
+        return "adult_explicit/photographic_porn"
+    if contains_any(blob, {"software ui", "screenshot", "screen capture", "terminal", "code editor", "desktop", "mobile app", "browser", "settings screen"}):
+        return "software_screenshots/software_ui_screenshots"
+    if contains_any(blob, {"receipt", "invoice", "form", "paperwork", "document", "scan", "scanned", "id card", "license", "text document"}):
+        return "documents_scans/scanned_documents"
+    if contains_any(blob, {"cartoon", "anime", "animation", "animated", "comic panel"}):
+        return "screen_media/cartoon_animation_stills"
+    if contains_any(blob, {"movie still", "tv still", "film still", "streaming", "video still", "television", "screenshot from a movie"}):
+        return "screen_media/movie_tv_stills"
+    if contains_any(blob, {"meme", "advertisement", "ad graphic", "web graphic", "social media post"}):
+        return "screen_media/memes_ads_web_graphics"
+    if contains_any(blob, {"album cover", "poster", "illustration", "digital art", "drawing", "painting", "graphic design", "cover art"}):
+        return "artwork_graphics/illustrations_posters"
+
+    # Context/style routes.
+    if contains_any(blob, {"concert", "live stage", "stage lighting", "performing", "performance", "band on stage", "musician performing"}):
+        return "events_performances/live_stage_performances"
+    if contains_any(blob, {"race track", "racetrack", "motorsport", "motor sport", "racing", "race car", "outdoor car racing", "track action"}):
+        return "sports_action/outdoor_motorsport"
+    if contains_any(blob, {"boxing", "mma", "martial arts", "octagon", "fight", "combat sport", "wrestling ring"}):
+        return "sports_action/combat_sports"
+    if contains_any(blob, {"basketball", "football", "soccer", "baseball", "tennis", "hockey", "field sport", "court sport"}):
+        return "sports_action/field_court_sports"
+    if contains_any(blob, {"studio portrait", "headshot", "professional portrait", "modeling photo", "studio lighting"}):
+        return "personal_photos/portraits_studio"
+    if contains_any(blob, {"family", "child", "children", "living room", "home", "domestic", "candid", "snapshot", "vacation", "personal photo", "camera personal"}):
+        if contains_any(blob, {"dog", "dogs", "cat", "cats", "pet", "pets", "puppy", "kitten"}):
+            return "personal_photos/domestic_pet_snapshots"
+        if contains_any(blob, {"travel", "vacation", "road trip", "hotel", "airport", "beach"}):
+            return "personal_photos/travel_candid_snapshots"
+        return "personal_photos/family_candid_snapshots"
+    if contains_any(blob, {"dog", "dogs", "cat", "cats", "pet", "pets", "puppy", "kitten"}):
+        return "personal_photos/domestic_pet_snapshots"
+    if contains_any(blob, {"landscape", "mountain", "forest", "sky", "sunset", "nature", "wildlife", "bird", "macro flower", "outdoor nature"}):
+        return "nature_landscapes/outdoor_nature_photos"
+    if contains_any(blob, {"building", "architecture", "city", "street", "landmark", "interior", "room", "urban"}):
+        return "architecture_places/architecture_place_photos"
+    if contains_any(blob, {"food", "drink", "restaurant", "plate", "meal", "coffee", "bar", "table setting"}):
+        return "food_lifestyle/food_drink_photos"
+    if contains_any(blob, {"car", "cars", "vehicle", "vehicles", "porsche", "ferrari", "truck", "motorcycle", "automotive"}):
+        if contains_any(blob, {"detail", "closeup", "wheel", "engine", "interior"}):
+            return "vehicle_photography/vehicle_detail_photos"
+        return "vehicle_photography/parked_vehicle_photos"
+    if contains_any(blob, {"guitar", "guitars", "amp", "amplifier", "drum", "keyboard", "instrument", "music gear", "pedal"}):
+        return "object_reference/music_gear_photos"
+    if contains_any(blob, {"product", "object", "still life", "gear", "equipment", "reference photo"}):
+        return "object_reference/product_reference_photos"
+
+    if "source_container:internet" in source_context or contains_any(blob, {"web saved", "web_saved", "reference image"}):
+        return "reference_images/general_visual_reference"
+    return "personal_photos/general_candid_snapshots"
+
+
+def validate_or_fallback_album_path(
+    *,
+    candidate_path: str,
+    metadata: dict[str, Any],
+    traits: dict[str, str],
+    source_context: str,
+    max_new_depth: int,
+    max_segment_chars: int,
+    uncertain_folder: str,
+    confidence: float,
+    reason: str,
+    raw_response: str,
+    allow_source_parent: bool,
+    strict_review: bool,
+) -> Classification:
+    normalized, error = normalize_folder_path(
+        candidate_path,
+        max_depth=max_new_depth,
+        max_segment_chars=max_segment_chars,
+    )
+    if not error:
+        normalized = canonicalize_album_path(normalized)
+        # Force new paths to at least section/album_style unless the model chose
+        # an already canonical singleton, in which case enrich it from traits.
+        if "/" not in normalized:
+            normalized = infer_fallback_album(
+                metadata=metadata,
+                traits=traits,
+                raw_album_path=normalized,
+                source_context=source_context,
+            )
+        policy_error = album_path_policy_reason(normalized, allow_source_parent=allow_source_parent)
+        if not policy_error:
+            return classification_for(
+                target_relative_path=normalized,
+                confidence=confidence,
+                reason=reason,
+                metadata=metadata,
+                album_traits=traits,
+                folder_action="create_new",
+                raw_album_path=candidate_path,
+                raw_response=raw_response,
+            )
+        error = policy_error
+
+    fallback_path = infer_fallback_album(
+        metadata=metadata,
+        traits=traits,
+        raw_album_path=candidate_path,
+        source_context=source_context,
+    )
+    fallback_policy_error = album_path_policy_reason(fallback_path, allow_source_parent=False)
+    if not fallback_policy_error and not strict_review:
+        return classification_for(
+            target_relative_path=fallback_path,
+            confidence=max(confidence, 0.50),
+            reason=f"Album path normalized to style-level fallback. Original model reason: {reason}",
+            metadata=metadata,
+            album_traits=traits,
+            folder_action="fallback_album",
+            raw_album_path=candidate_path,
+            raw_response=raw_response,
+            validation_error=f"model album path rejected: {error}",
         )
-    return available
+
+    return folder_for_uncertain(
+        f"Could not derive a safe album-level destination. Original model reason: {reason}",
+        uncertain_folder=uncertain_folder,
+        confidence=confidence,
+        metadata=metadata,
+        album_traits=traits,
+        raw_response=raw_response,
+        validation_error=f"model album path rejected: {error}; fallback_error={fallback_policy_error}",
+    )
 
 
-def format_available_directory_prompt(available_directories: dict[str, Path]) -> str:
-    if not available_directories:
-        return "Existing folders in this directory: none."
+def validate_model_decision(
+    parsed: dict[str, Any],
+    *,
+    catalog: FolderCatalog,
+    source_context: str,
+    max_new_depth: int,
+    max_segment_chars: int,
+    uncertain_folder: str,
+    raw_response: str,
+    allow_source_parent: bool,
+    strict_review: bool,
+) -> tuple[Classification, bool]:
+    action = str(parsed.get("folder_action", "")).strip().lower()
+    confidence = clamp_confidence(parsed.get("confidence", 0))
+    reason = str(parsed.get("reason", "")).strip() or "Model did not provide a reason."
+    metadata = clean_metadata(parsed.get("metadata", {}))
+    traits = clean_traits(parsed.get("album_traits", {}))
+    existing_album_id = normalize_existing_album_id(parsed.get("existing_album_id", ""))
+    raw_album_path = str(parsed.get("album_path", "")).strip()
 
-    lines = [
-        "Existing folders in this directory. If one fits, return the category name shown before the colon:"
-    ]
-    for category, path in sorted(available_directories.items()):
-        lines.append(f"- {category}: ./{path.name}")
-    return "\n".join(lines)
+    if action not in {"reuse_existing", "create_new", "review"}:
+        fallback = infer_fallback_album(
+            metadata=metadata,
+            traits=traits,
+            raw_album_path=raw_album_path,
+            source_context=source_context,
+        )
+        return (
+            classification_for(
+                target_relative_path=fallback,
+                confidence=max(confidence, 0.45),
+                reason=f"Invalid action from model; using inferred album fallback. Original reason: {reason}",
+                metadata=metadata,
+                album_traits=traits,
+                folder_action="fallback_album",
+                raw_album_path=raw_album_path,
+                raw_response=raw_response,
+                validation_error=f"invalid folder_action {action!r}",
+            ),
+            False,
+        )
+
+    if action == "reuse_existing":
+        album = catalog.albums.get(existing_album_id)
+        if album is not None:
+            return (
+                classification_for(
+                    target_relative_path=album.relative_path,
+                    confidence=confidence,
+                    reason=reason,
+                    metadata=metadata,
+                    album_traits=traits,
+                    folder_action="reuse_existing",
+                    existing_album_id=existing_album_id,
+                    raw_album_path=raw_album_path,
+                    raw_response=raw_response,
+                ),
+                True,
+            )
+        # Unknown existing id should not become review-heavy; infer style fallback.
+        result = validate_or_fallback_album_path(
+            candidate_path=raw_album_path,
+            metadata=metadata,
+            traits=traits,
+            source_context=source_context,
+            max_new_depth=max_new_depth,
+            max_segment_chars=max_segment_chars,
+            uncertain_folder=uncertain_folder,
+            confidence=confidence,
+            reason=reason,
+            raw_response=raw_response,
+            allow_source_parent=allow_source_parent,
+            strict_review=strict_review,
+        )
+        return (replace(result, validation_error=(result.validation_error or f"unknown existing_album_id {existing_album_id!r}")), False)
+
+    if action == "review":
+        # The model often uses review as a crutch. Unless strict_review is set,
+        # send normal images to a fallback album when traits/metadata give enough signal.
+        if strict_review:
+            return (
+                folder_for_uncertain(
+                    reason,
+                    uncertain_folder=uncertain_folder,
+                    confidence=confidence,
+                    metadata=metadata,
+                    album_traits=traits,
+                    raw_response=raw_response,
+                ),
+                True,
+            )
+        fallback_path = infer_fallback_album(
+            metadata=metadata,
+            traits=traits,
+            raw_album_path=raw_album_path,
+            source_context=source_context,
+        )
+        if fallback_path != DEFAULT_UNCERTAIN_FOLDER:
+            return (
+                classification_for(
+                    target_relative_path=fallback_path,
+                    confidence=max(confidence, 0.45),
+                    reason=f"Model chose review, but metadata supports a normal album fallback. Original: {reason}",
+                    metadata=metadata,
+                    album_traits=traits,
+                    folder_action="fallback_album",
+                    raw_album_path=raw_album_path,
+                    raw_response=raw_response,
+                    validation_error="model returned review; fallback album applied",
+                ),
+                True,
+            )
+        return (
+            folder_for_uncertain(
+                reason,
+                uncertain_folder=uncertain_folder,
+                confidence=confidence,
+                metadata=metadata,
+                album_traits=traits,
+                raw_response=raw_response,
+            ),
+            True,
+        )
+
+    # create_new
+    normalized, error = normalize_folder_path(
+        raw_album_path,
+        max_depth=max_new_depth,
+        max_segment_chars=max_segment_chars,
+    )
+    if not error:
+        normalized = canonicalize_album_path(normalized)
+        existing_match = catalog.by_slug_path.get(normalized)
+        if existing_match:
+            return (
+                classification_for(
+                    target_relative_path=existing_match.relative_path,
+                    confidence=confidence,
+                    reason=f"Model proposed an existing album path; reusing it. {reason}",
+                    metadata=metadata,
+                    album_traits=traits,
+                    folder_action="reuse_existing",
+                    existing_album_id=existing_match.album_id,
+                    raw_album_path=raw_album_path,
+                    raw_response=raw_response,
+                ),
+                True,
+            )
+
+    return (
+        validate_or_fallback_album_path(
+            candidate_path=raw_album_path,
+            metadata=metadata,
+            traits=traits,
+            source_context=source_context,
+            max_new_depth=max_new_depth,
+            max_segment_chars=max_segment_chars,
+            uncertain_folder=uncertain_folder,
+            confidence=confidence,
+            reason=reason,
+            raw_response=raw_response,
+            allow_source_parent=allow_source_parent,
+            strict_review=strict_review,
+        ),
+        error is None,
+    )
 
 
-def configured_target_dir(target: str, base_directory: Path) -> Path:
-    target_path = Path(target)
-    if target_path.is_absolute():
-        return target_path
-    return base_directory / target_path
+def post_lm_studio(*, endpoint: str, payload: dict[str, Any], timeout: int, retries: int) -> dict[str, Any]:
+    last_error: Exception | None = None
+    for attempt in range(max(1, retries + 1)):
+        try:
+            response = requests.post(endpoint, json=payload, timeout=timeout)
+            if response.ok:
+                return response.json()
+            body = response.text.strip()
+            if len(body) > 1200:
+                body = body[:1200] + "..."
+            raise RuntimeError(f"LM Studio returned HTTP {response.status_code}: {body or response.reason}")
+        except (requests.RequestException, RuntimeError, json.JSONDecodeError) as exc:
+            last_error = exc
+            if attempt >= retries:
+                break
+            time.sleep(min(2.0 * (attempt + 1), 6.0))
+    raise RuntimeError(str(last_error) if last_error else "LM Studio request failed")
 
 
-def target_dir_for_category(
-    category: str, available_directories: dict[str, Path], base_directory: Path
-) -> Path | None:
-    if category in CATEGORIES:
-        target = CATEGORIES[category]
-        return configured_target_dir(target, base_directory) if target is not None else None
-    if category in available_directories:
-        return available_directories[category]
-    return base_directory / category
+def classify_image(
+    image_b64: str,
+    mime_type: str,
+    *,
+    source_relative_path: str,
+    source_context: str,
+    catalog: FolderCatalog,
+    model: str,
+    endpoint: str,
+    max_tokens: int,
+    timeout: int,
+    retries: int,
+    debug_model_output: bool,
+    catalog_prompt_limit: int,
+    max_new_depth: int,
+    max_segment_chars: int,
+    uncertain_folder: str,
+    allow_source_parent: bool,
+    strict_review: bool,
+) -> Classification:
+    base_prompt = build_classification_prompt(
+        source_relative_path=source_relative_path,
+        source_context=source_context,
+        catalog=catalog,
+        catalog_prompt_limit=catalog_prompt_limit,
+        max_new_depth=max_new_depth,
+    )
+    last_result = folder_for_uncertain(
+        "Model did not return a usable album decision.",
+        uncertain_folder=uncertain_folder,
+        confidence=0,
+    )
+    retry_detail = ""
 
+    for attempt in range(2):
+        prompt = base_prompt
+        if attempt > 0:
+            prompt = (
+                f"{base_prompt}\n\n"
+                "Your previous answer was invalid or too subject-specific. Correct it now. "
+                "Return an album-level media/style/context path. Do not use object/brand/species-only folders. "
+                f"Validation issue: {retry_detail}"
+            )
 
-def unique_destination(target_dir: Path, source: Path) -> Path:
-    suffix = source.suffix.lower()
-    for _ in range(10_000):
-        candidate = target_dir / f"{uuid.uuid4()}{suffix}"
-        if not candidate.exists():
-            return candidate
+        payload = {
+            "model": model,
+            "temperature": 0,
+            "frequency_penalty": 0.4,
+            "presence_penalty": 0.2,
+            "max_tokens": max_tokens,
+            "stream": False,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "photo_library_album_decision",
+                    "strict": True,
+                    "schema": RESPONSE_SCHEMA,
+                },
+            },
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{image_b64}"}},
+                    ],
+                },
+            ],
+        }
 
-    raise RuntimeError(f"could not find unique destination for {source.name}")
+        data = post_lm_studio(endpoint=endpoint, payload=payload, timeout=timeout, retries=retries)
+        choices = data.get("choices", [])
+        message = choices[0].get("message", {}) if choices and isinstance(choices[0], dict) else {}
+        content = extract_message_text(message)
+        raw_response = content or json.dumps(message, sort_keys=True)
+        parsed = parse_json_object(content)
+        result, valid = validate_model_decision(
+            parsed,
+            catalog=catalog,
+            source_context=source_context,
+            max_new_depth=max_new_depth,
+            max_segment_chars=max_segment_chars,
+            uncertain_folder=uncertain_folder,
+            raw_response=raw_response,
+            allow_source_parent=allow_source_parent,
+            strict_review=strict_review,
+        )
+        last_result = result
+        retry_detail = result.validation_error or "decision was too narrow, broad, or invalid"
+
+        if debug_model_output:
+            print(
+                "MODEL "
+                f"attempt={attempt + 1} "
+                f"action={result.folder_action!r} "
+                f"existing_id={result.existing_album_id!r} "
+                f"target={result.target_relative_path!r} "
+                f"confidence={result.confidence:.2f} "
+                f"valid={valid} "
+                f"validation_error={result.validation_error!r}: {raw_response}"
+            )
+        if valid or result.folder_action == "fallback_album":
+            return result
+
+    return last_result
 
 
 def hash_file(path: Path) -> str:
@@ -527,48 +1814,175 @@ def hash_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def duplicate_classification(duplicate_of: Path) -> Classification:
-    return Classification(
-        category=DUPLICATE_CATEGORY,
-        confidence=1.0,
-        reason=f"Exact SHA-256 duplicate of {duplicate_of}.",
-        metadata={
-            "description": "Exact duplicate image file.",
-            "keywords": ["duplicate", "sha256_match"],
-        },
-    )
+def sidecar_for_image(path: Path) -> Path:
+    return path.with_suffix(".xmp")
 
 
-def duplicate_target_dir(base_directory: Path) -> Path:
-    target = CATEGORIES[DUPLICATE_CATEGORY]
-    return configured_target_dir(target, base_directory)
+def json_sidecar_for_image(path: Path) -> Path:
+    return path.with_suffix(".lm-sort-images.json")
 
 
-def configured_output_dirs(base_directory: Path) -> set[Path]:
-    roots = {configured_target_dir(target, base_directory) for target in CATEGORIES.values() if target is not None}
-    roots.add(base_directory / CLASSIFICATIONS_DIR)
-    return roots
+def sidecars_for_image(path: Path) -> list[Path]:
+    sidecars: list[Path] = []
+    for sidecar in (sidecar_for_image(path), json_sidecar_for_image(path)):
+        if sidecar.is_file():
+            sidecars.append(sidecar)
+    return sidecars
+
+
+def sidecar_destination(source_sidecar: Path, source: Path, destination: Path) -> Path:
+    if source_sidecar == sidecar_for_image(source):
+        return sidecar_for_image(destination)
+    if source_sidecar == json_sidecar_for_image(source):
+        return json_sidecar_for_image(destination)
+    return destination.parent / source_sidecar.name
+
+
+def handle_source_sidecars(
+    source: Path,
+    destination: Path,
+    *,
+    action: str,
+    dry_run: bool,
+) -> list[Path]:
+    """Move or remove co-located sidecars so the image move does not leave orphans."""
+    affected: list[Path] = []
+    for sidecar in sidecars_for_image(source):
+        if action == "move":
+            target = sidecar_destination(sidecar, source, destination)
+            if dry_run:
+                affected.append(target)
+                continue
+            try:
+                if target.exists():
+                    target.unlink()
+                shutil.move(str(sidecar), str(target))
+                affected.append(target)
+            except OSError as exc:
+                print(f"Warning: could not move sidecar {sidecar} -> {target}: {exc}", file=sys.stderr)
+        elif action == "remove":
+            if dry_run:
+                affected.append(sidecar)
+                continue
+            try:
+                sidecar.unlink()
+                affected.append(sidecar)
+            except OSError as exc:
+                print(f"Warning: could not remove sidecar {sidecar}: {exc}", file=sys.stderr)
+    return affected
+
+
+def has_lm_sort_sidecar(path: Path) -> bool:
+    sidecars = [sidecar_for_image(path), json_sidecar_for_image(path)]
+    for sidecar in sidecars:
+        if not sidecar.is_file():
+            continue
+        try:
+            text = sidecar.read_text(encoding="utf-8", errors="ignore")
+        except OSError as exc:
+            print(f"Warning: could not read sidecar {sidecar}: {exc}", file=sys.stderr)
+            continue
+        if "lm-sort-images" in text:
+            return True
+    return False
+
+
+def scan_images_for_processing(
+    directory: Path,
+    recursive: bool,
+    excluded_roots: Iterable[Path],
+    *,
+    stat_workers: int = 8,
+    progress_interval_s: float = 5.0,
+    limit: int = 0,
+) -> tuple[list[Path], list[Path]]:
+    """Find images to process and partition already-processed ones, with progress output.
+
+    Listing images and stat'ing their sidecars is done in small batches so that, when
+    --limit is set, this can stop as soon as enough processable images are found instead
+    of first walking the entire directory (which is what made --limit look like a hang
+    on large/external/network volumes with hundreds of thousands of files).
+    """
+    scope = "recursively" if recursive else "top-level only"
+    limit_note = f"; stopping early once {limit} processable image(s) are found" if limit else ""
+    print(f"Scanning {directory} for images ({scope}){limit_note}...")
+
+    if limit:
+        batch_size = max(stat_workers, min(200, limit * 5))
+    else:
+        batch_size = max(50, stat_workers * 10)
+
+    start = time.monotonic()
+    last_report = start
+    scanned = 0
+    already_processed_paths: list[Path] = []
+    processable_paths: list[Path] = []
+    batch: list[Path] = []
+    stopped_early = False
+
+    def flush_batch(executor: ThreadPoolExecutor) -> None:
+        if not batch:
+            return
+        future_to_path = {executor.submit(has_lm_sort_sidecar, path): path for path in batch}
+        for future in as_completed(future_to_path):
+            path = future_to_path[future]
+            if future.result():
+                already_processed_paths.append(path)
+            else:
+                processable_paths.append(path)
+        batch.clear()
+
+    with ThreadPoolExecutor(max_workers=max(1, stat_workers)) as executor:
+        for path in iter_images(directory, recursive, excluded_roots=excluded_roots):
+            batch.append(path)
+            scanned += 1
+            now = time.monotonic()
+            if now - last_report >= progress_interval_s:
+                print(f"  ...scanned {scanned} image(s) so far ({now - start:.0f}s elapsed)")
+                last_report = now
+            if len(batch) >= batch_size:
+                flush_batch(executor)
+                if limit and len(processable_paths) >= limit:
+                    stopped_early = True
+                    break
+        if not stopped_early:
+            flush_batch(executor)
+
+    elapsed = time.monotonic() - start
+    if stopped_early:
+        print(
+            f"Stopped scanning early after {scanned} image(s) ({elapsed:.1f}s): "
+            f"found {len(processable_paths)} processable image(s), enough for --limit {limit}. "
+            "Not the full directory total; rerun without --limit for full counts."
+        )
+    else:
+        print(
+            f"Scanned {scanned} image(s) in {elapsed:.1f}s: "
+            f"{len(processable_paths)} to process, {len(already_processed_paths)} already processed."
+        )
+    return already_processed_paths, processable_paths
 
 
 def build_duplicate_index(
     *,
-    base_directory: Path,
-    available_directories: dict[str, Path],
+    roots: Iterable[Path],
     source_paths: Iterable[Path],
+    progress_interval_s: float = 5.0,
 ) -> dict[str, dict[str, Any]]:
     source_set = {path.resolve() for path in source_paths}
-    roots: set[Path] = set()
-
-    for category, target in CATEGORIES.items():
-        if category == DUPLICATE_CATEGORY or target is None:
-            continue
-        roots.add(configured_target_dir(target, base_directory))
-    roots.update(available_directories.values())
-
     duplicate_index: dict[str, dict[str, Any]] = {}
-    for root in sorted(roots, key=lambda path: str(path)):
-        if not root.is_dir():
-            continue
+    existing_roots = sorted({path.resolve() for path in roots if path.is_dir()}, key=lambda path: str(path))
+    if not existing_roots:
+        return duplicate_index
+
+    print(
+        f"Hashing existing images under {len(existing_roots)} folder(s) for duplicate detection "
+        "(pass --skip-duplicate-check to skip this on large libraries)..."
+    )
+    start = time.monotonic()
+    last_report = start
+    hashed = 0
+    for root in existing_roots:
         for existing in iter_images(root, recursive=True):
             if existing.resolve() in source_set:
                 continue
@@ -577,52 +1991,60 @@ def build_duplicate_index(
             except OSError as exc:
                 print(f"Warning: could not hash existing image {existing}: {exc}", file=sys.stderr)
                 continue
-            duplicate_index.setdefault(
-                file_hash,
-                {
-                    "destination": existing,
-                    "target_dir": existing.parent,
-                },
-            )
+            duplicate_index.setdefault(file_hash, {"destination": existing, "target_dir": existing.parent})
+            hashed += 1
+            now = time.monotonic()
+            if now - last_report >= progress_interval_s:
+                print(f"  ...hashed {hashed} existing image(s) so far ({now - start:.0f}s elapsed)")
+                last_report = now
+    print(f"Finished hashing {hashed} existing image(s) in {time.monotonic() - start:.1f}s.")
     return duplicate_index
 
 
-def sidecar_for_image(path: Path) -> Path:
-    return path.with_suffix(".xmp")
-
-
-def has_lm_sort_sidecar(path: Path) -> bool:
-    sidecar = sidecar_for_image(path)
-    if not sidecar.is_file():
-        return False
-    try:
-        text = sidecar.read_text(encoding="utf-8", errors="ignore")
-    except OSError as exc:
-        print(f"Warning: could not read sidecar {sidecar}: {exc}", file=sys.stderr)
-        return False
-    return "lm-sort-images" in text
-
-
-def add_duplicate_anchor(
-    duplicate_index: dict[str, dict[str, Any]],
-    path: Path,
-) -> None:
+def add_duplicate_anchor(duplicate_index: dict[str, dict[str, Any]], path: Path) -> None:
     try:
         file_hash = hash_file(path)
     except OSError as exc:
         print(f"Warning: could not hash existing image {path}: {exc}", file=sys.stderr)
         return
-    duplicate_index.setdefault(
-        file_hash,
-        {
-            "destination": path,
-            "target_dir": path.parent,
-        },
+    duplicate_index.setdefault(file_hash, {"destination": path, "target_dir": path.parent})
+
+
+def duplicate_classification(duplicate_of: Path, *, duplicates_folder: str) -> Classification:
+    return classification_for(
+        target_relative_path=duplicates_folder,
+        confidence=1.0,
+        reason=f"Exact SHA-256 duplicate of {duplicate_of}.",
+        metadata={"description": "Exact duplicate image file.", "keywords": ["duplicate", "sha256_match"]},
+        album_traits={"media_kind": "duplicate", "capture_context": "duplicate", "visual_style": "duplicate", "source_type": "duplicate"},
+        folder_action="duplicate",
     )
 
 
-def display_category(category: str) -> str:
-    return category.replace("_", " ").strip().title()
+def no_content_classification(*, no_content_folder: str, brightness: float, threshold: float) -> Classification:
+    return classification_for(
+        target_relative_path=no_content_folder,
+        confidence=1.0,
+        reason=f"Average brightness {brightness:.2f} is below threshold {threshold:.2f}; likely blank or low-information.",
+        metadata={"description": "Nearly all-black or low-information image.", "keywords": ["no_content", "blank", "dark", "low_information"]},
+        album_traits={"media_kind": "no_content", "capture_context": "low_information", "visual_style": "blank", "source_type": "unknown"},
+        folder_action="no_content",
+    )
+
+
+def corrupt_classification(*, corrupt_folder: str, error: str) -> Classification:
+    return classification_for(
+        target_relative_path=corrupt_folder,
+        confidence=1.0,
+        reason=f"Image could not be opened for classification: {error}",
+        metadata={"description": "Image file could not be decoded for visual classification.", "keywords": ["corrupt", "decode_error", "needs_review"]},
+        album_traits={"media_kind": "corrupt", "capture_context": "decode_error", "visual_style": "corrupt", "source_type": "unknown"},
+        folder_action="corrupt",
+    )
+
+
+def display_category(relative_path: str) -> str:
+    return relative_path.replace("/", " | ").replace("_", " ").strip().title()
 
 
 def metadata_description(classification: Classification) -> str:
@@ -634,24 +2056,22 @@ def metadata_description(classification: Classification) -> str:
 
 def metadata_keywords(classification: Classification, original_path: Path) -> list[str]:
     raw_keywords = classification.metadata.get("keywords", [])
-    keywords: list[str] = [classification.category, display_category(classification.category)]
-
+    keywords: list[str] = [
+        classification.target_relative_path,
+        display_category(classification.target_relative_path),
+        classification.folder_action,
+        *classification.album_traits.values(),
+    ]
     if isinstance(raw_keywords, list):
         for keyword in raw_keywords:
             if isinstance(keyword, str):
                 keywords.append(keyword)
-
-    keywords.extend(
-        [
-            original_path.suffix.lower().lstrip("."),
-            f"lm-sort-images:{classification.category}",
-        ]
-    )
+    keywords.extend([original_path.suffix.lower().lstrip("."), f"lm-sort-images:{classification.target_relative_path}"])
 
     seen: set[str] = set()
     cleaned: list[str] = []
     for keyword in keywords:
-        normalized = " ".join(keyword.replace("_", " ").split())
+        normalized = " ".join(str(keyword).replace("_", " ").replace("/", " ").split())
         key = normalized.casefold()
         if normalized and key not in seen:
             seen.add(key)
@@ -662,8 +2082,7 @@ def metadata_keywords(classification: Classification, original_path: Path) -> li
 def run_exiftool(args: list[str]) -> None:
     exiftool = shutil.which("exiftool")
     if not exiftool:
-        raise RuntimeError("exiftool is required to write XMP sidecars")
-
+        raise RuntimeError("exiftool is not installed")
     result = subprocess.run(
         [exiftool, *args],
         text=True,
@@ -676,6 +2095,38 @@ def run_exiftool(args: list[str]) -> None:
         raise RuntimeError(f"exiftool failed: {details}")
 
 
+def write_json_sidecar(
+    *,
+    destination: Path,
+    original_path: Path,
+    file_hash: str,
+    classification: Classification,
+    duplicate_of: Path | None,
+) -> SidecarResult:
+    sidecar = json_sidecar_for_image(destination)
+    payload = {
+        "creator_tool": f"lm-sort-images {SCRIPT_VERSION}",
+        "metadata_date": datetime.now(timezone.utc).isoformat(),
+        "original_path": str(original_path),
+        "destination": str(destination),
+        "sha256": file_hash,
+        "duplicate_of": str(duplicate_of) if duplicate_of else None,
+        "classification": {
+            "target_relative_path": classification.target_relative_path,
+            "folder_action": classification.folder_action,
+            "existing_album_id": classification.existing_album_id,
+            "confidence": classification.confidence,
+            "reason": classification.reason,
+            "album_traits": classification.album_traits,
+            "metadata": classification.metadata,
+            "validation_error": classification.validation_error,
+            "raw_album_path": classification.raw_album_path,
+        },
+    }
+    sidecar.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    return SidecarResult(path=sidecar, kind="json")
+
+
 def write_xmp_sidecar(
     *,
     destination: Path,
@@ -683,21 +2134,20 @@ def write_xmp_sidecar(
     file_hash: str,
     classification: Classification,
     duplicate_of: Path | None,
-    dry_run: bool,
-) -> Path:
-    sidecar = destination.with_suffix(".xmp")
-    if dry_run:
-        return sidecar
-
-    category = display_category(classification.category)
+) -> SidecarResult:
+    sidecar = sidecar_for_image(destination)
+    category = display_category(classification.target_relative_path)
     description = metadata_description(classification)
     keywords = metadata_keywords(classification, original_path)
+    trait_text = ", ".join(f"{key}={value}" for key, value in classification.album_traits.items())
     instructions = (
         f"{classification.reason} Confidence: {classification.confidence:.2f}. "
-        f"SHA-256: {file_hash}."
+        f"Action: {classification.folder_action}. Traits: {trait_text}. SHA-256: {file_hash}."
     )
     if duplicate_of:
         instructions = f"{instructions} Duplicate of: {duplicate_of}."
+    if classification.validation_error:
+        instructions = f"{instructions} Validation issue: {classification.validation_error}."
 
     args = [
         "-o",
@@ -717,28 +2167,643 @@ def write_xmp_sidecar(
     for keyword in keywords:
         args.append(f"-XMP-dc:Subject={keyword}")
         args.append(f"-XMP-lr:HierarchicalSubject={category}|{keyword}")
-
     args.append(str(destination))
     run_exiftool(args)
-    return sidecar
+    return SidecarResult(path=sidecar, kind="xmp")
 
 
-def required_volume_roots() -> list[Path]:
-    roots: set[Path] = set()
-    for target in CATEGORIES.values():
-        if target is None:
+def write_metadata_sidecar(
+    *,
+    destination: Path,
+    original_path: Path,
+    file_hash: str,
+    classification: Classification,
+    duplicate_of: Path | None,
+    dry_run: bool,
+    sidecar_format: str,
+) -> SidecarResult:
+    if dry_run or sidecar_format == "none":
+        return SidecarResult(path=None, kind="none")
+    if sidecar_format in {"xmp", "auto"}:
+        try:
+            return write_xmp_sidecar(
+                destination=destination,
+                original_path=original_path,
+                file_hash=file_hash,
+                classification=classification,
+                duplicate_of=duplicate_of,
+            )
+        except RuntimeError as exc:
+            if sidecar_format == "xmp":
+                raise
+            print(f"Warning: could not write XMP sidecar for {destination}: {exc}; writing JSON sidecar instead.", file=sys.stderr)
+    return write_json_sidecar(
+        destination=destination,
+        original_path=original_path,
+        file_hash=file_hash,
+        classification=classification,
+        duplicate_of=duplicate_of,
+    )
+
+
+def log_classification(
+    *,
+    base_directory: Path,
+    source: Path,
+    destination: Path,
+    file_hash: str,
+    classification: Classification,
+    duplicate_of: Path | None,
+    dry_run: bool,
+) -> None:
+    if dry_run:
+        return
+    log_dir = base_directory / CLASSIFICATIONS_DIR
+    log_dir.mkdir(parents=True, exist_ok=True)
+    entry = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "script_version": SCRIPT_VERSION,
+        "source": str(source),
+        "destination": str(destination),
+        "sha256": file_hash,
+        "duplicate_of": str(duplicate_of) if duplicate_of else None,
+        "classification": {
+            "target_relative_path": classification.target_relative_path,
+            "folder_action": classification.folder_action,
+            "existing_album_id": classification.existing_album_id,
+            "raw_album_path": classification.raw_album_path,
+            "confidence": classification.confidence,
+            "reason": classification.reason,
+            "album_traits": classification.album_traits,
+            "metadata": classification.metadata,
+            "validation_error": classification.validation_error,
+        },
+    }
+    with (log_dir / "classifications.jsonl").open("a", encoding="utf-8") as file:
+        file.write(json.dumps(entry, sort_keys=True) + "\n")
+
+
+TAG_GENERIC_KEYWORDS = {
+    "misc",
+    "other",
+    "unknown",
+    "image",
+    "images",
+    "photo",
+    "photos",
+    "picture",
+    "pictures",
+    "thing",
+    "things",
+    "stuff",
+    "object",
+    "objects",
+    "unsorted",
+    "uncategorized",
+    "general",
+    "assorted",
+    "random",
+}
+
+
+def clean_tag_keywords(value: Any, *, max_keywords: int = 60) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, str):
             continue
-        path = Path(target)
-        if len(path.parts) >= 3 and path.parts[1] == "Volumes":
-            roots.add(Path(path.parts[0], path.parts[1], path.parts[2]))
+        normalized = " ".join(item.replace("_", " ").replace("/", " ").split()).strip()
+        if not normalized:
+            continue
+        key = normalized.casefold()
+        if key in seen:
+            continue
+        if key in TAG_GENERIC_KEYWORDS:
+            continue
+        seen.add(key)
+        cleaned.append(normalized)
+        if len(cleaned) >= max_keywords:
+            break
+    return cleaned
+
+
+def clean_hierarchical_subject(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, str):
+            continue
+        parts: list[str] = []
+        for part in item.split("/"):
+            slug = slugify_segment(part, max_chars=48)
+            if slug:
+                parts.append(slug)
+        if not parts:
+            continue
+        path = "/".join(parts)
+        key = path.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(path)
+    return cleaned[:20]
+
+
+def clean_tag_traits(value: Any) -> dict[str, str]:
+    defaults = {
+        "media_kind": "unknown",
+        "capture_context": "unknown",
+        "visual_style": "unknown",
+        "source_type": "unknown",
+    }
+    if not isinstance(value, dict):
+        return defaults
+    cleaned = dict(defaults)
+    for key in defaults:
+        raw = value.get(key)
+        if isinstance(raw, str) and raw.strip():
+            slug = slugify_segment(raw, max_chars=64)
+            cleaned[key] = slug or "unknown"
+    return cleaned
+
+
+def clean_content_flags(value: Any) -> dict[str, bool]:
+    defaults = {
+        "is_explicit": False,
+        "is_screenshot": False,
+        "is_document": False,
+        "is_artwork": False,
+        "is_screen_media": False,
+        "is_low_quality": False,
+        "is_meme_or_ad": False,
+    }
+    if not isinstance(value, dict):
+        return defaults
+    cleaned = dict(defaults)
+    for key in defaults:
+        raw = value.get(key)
+        if isinstance(raw, bool):
+            cleaned[key] = raw
+    return cleaned
+
+
+def parse_tag_result(parsed: dict[str, Any], *, raw_response: str) -> TagResult:
+    description = str(parsed.get("description", "")).strip()
+    primary_label = slugify_segment(str(parsed.get("primary_label", "")), max_chars=48)
+    keywords = clean_tag_keywords(parsed.get("keywords", []))
+    hierarchical_subject = clean_hierarchical_subject(parsed.get("hierarchical_subject", []))
+    traits = clean_tag_traits(parsed.get("traits", {}))
+    content_flags = clean_content_flags(parsed.get("content_flags", {}))
+    confidence = clamp_confidence(parsed.get("confidence", 0))
+    reason = str(parsed.get("reason", "")).strip() or "Model did not provide a reason."
+    return TagResult(
+        description=description,
+        primary_label=primary_label,
+        keywords=keywords,
+        hierarchical_subject=hierarchical_subject,
+        traits=traits,
+        content_flags=content_flags,
+        confidence=confidence,
+        reason=reason,
+        raw_response=raw_response,
+    )
+
+
+def tag_result_for_duplicate(duplicate_of: Path) -> TagResult:
+    return TagResult(
+        description="Exact duplicate image file.",
+        primary_label="duplicate",
+        keywords=["duplicate", "sha256_match"],
+        hierarchical_subject=[],
+        traits={
+            "media_kind": "duplicate",
+            "capture_context": "duplicate",
+            "visual_style": "duplicate",
+            "source_type": "duplicate",
+        },
+        content_flags={
+            "is_explicit": False,
+            "is_screenshot": False,
+            "is_document": False,
+            "is_artwork": False,
+            "is_screen_media": False,
+            "is_low_quality": False,
+            "is_meme_or_ad": False,
+        },
+        confidence=1.0,
+        reason=f"Exact SHA-256 duplicate of {duplicate_of}.",
+    )
+
+
+def tag_result_for_corrupt(error: str) -> TagResult:
+    return TagResult(
+        description="Image file could not be decoded for visual tagging.",
+        primary_label="corrupt",
+        keywords=["corrupt", "decode_error", "needs_review"],
+        hierarchical_subject=[],
+        traits={
+            "media_kind": "corrupt",
+            "capture_context": "decode_error",
+            "visual_style": "corrupt",
+            "source_type": "unknown",
+        },
+        content_flags={
+            "is_explicit": False,
+            "is_screenshot": False,
+            "is_document": False,
+            "is_artwork": False,
+            "is_screen_media": False,
+            "is_low_quality": True,
+            "is_meme_or_ad": False,
+        },
+        confidence=1.0,
+        reason=f"Image could not be opened for tagging: {error}",
+    )
+
+
+def tag_result_for_no_content(brightness: float, threshold: float) -> TagResult:
+    return TagResult(
+        description="Nearly all-black or low-information image.",
+        primary_label="no_content",
+        keywords=["no_content", "blank", "dark", "low_information"],
+        hierarchical_subject=[],
+        traits={
+            "media_kind": "no_content",
+            "capture_context": "low_information",
+            "visual_style": "blank",
+            "source_type": "unknown",
+        },
+        content_flags={
+            "is_explicit": False,
+            "is_screenshot": False,
+            "is_document": False,
+            "is_artwork": False,
+            "is_screen_media": False,
+            "is_low_quality": True,
+            "is_meme_or_ad": False,
+        },
+        confidence=1.0,
+        reason=f"Average brightness {brightness:.2f} is below threshold {threshold:.2f}; likely blank or low-information.",
+    )
+
+
+def tag_image(
+    image_b64: str,
+    mime_type: str,
+    *,
+    model: str,
+    endpoint: str,
+    max_tokens: int,
+    timeout: int,
+    retries: int,
+    debug_model_output: bool,
+    image_label: str = "",
+) -> TagResult:
+    prompt = build_tag_prompt()
+    last_result = TagResult(
+        description="",
+        primary_label="",
+        keywords=[],
+        hierarchical_subject=[],
+        traits={
+            "media_kind": "unknown",
+            "capture_context": "unknown",
+            "visual_style": "unknown",
+            "source_type": "unknown",
+        },
+        content_flags={
+            "is_explicit": False,
+            "is_screenshot": False,
+            "is_document": False,
+            "is_artwork": False,
+            "is_screen_media": False,
+            "is_low_quality": False,
+            "is_meme_or_ad": False,
+        },
+        confidence=0.0,
+        reason="Model did not return a usable tag response.",
+    )
+
+    for attempt in range(2):
+        attempt_prompt = prompt
+        if attempt > 0:
+            attempt_prompt = (
+                f"{prompt}\n\n"
+                "Your previous answer was invalid or missing required fields. "
+                "Return complete valid JSON with description, primary_label, keywords, "
+                "hierarchical_subject, traits, content_flags, confidence, and reason."
+            )
+        payload = {
+            "model": model,
+            "temperature": 0,
+            "frequency_penalty": 0.4,
+            "presence_penalty": 0.2,
+            "max_tokens": max_tokens,
+            "stream": False,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "image_metadata_tags",
+                    "strict": True,
+                    "schema": TAG_RESPONSE_SCHEMA,
+                },
+            },
+            "messages": [
+                {"role": "system", "content": TAG_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": attempt_prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{image_b64}"}},
+                    ],
+                },
+            ],
+        }
+
+        data = post_lm_studio(endpoint=endpoint, payload=payload, timeout=timeout, retries=retries)
+        choices = data.get("choices", [])
+        message = choices[0].get("message", {}) if choices and isinstance(choices[0], dict) else {}
+        content = extract_message_text(message)
+        raw_response = content or json.dumps(message, sort_keys=True)
+        parsed = parse_json_object(content)
+        if not parsed:
+            last_result = TagResult(
+                description="",
+                primary_label="",
+                keywords=[],
+                hierarchical_subject=[],
+                traits=last_result.traits,
+                content_flags=last_result.content_flags,
+                confidence=0.0,
+                reason="Model did not return parseable JSON.",
+                raw_response=raw_response,
+                validation_error="unparseable model response",
+            )
+        else:
+            last_result = parse_tag_result(parsed, raw_response=raw_response)
+
+        if debug_model_output:
+            print(
+                f"MODEL attempt={attempt + 1} label={last_result.primary_label!r} "
+                f"confidence={last_result.confidence:.2f} keywords={len(last_result.keywords)}: {raw_response}"
+            )
+        if last_result.description or last_result.primary_label or last_result.keywords:
+            return last_result
+
+    label = f" {image_label}" if image_label else ""
+    print(
+        f"WARNING: model returned no usable tag data after 2 attempts{label} "
+        "(likely a repetition loop that ran out of tokens before closing the JSON); "
+        "marking as tagging_failed for review.",
+        file=sys.stderr,
+    )
+    return replace(
+        last_result,
+        primary_label="tagging_failed",
+        keywords=["tagging_failed", "needs_review", "model_output_truncated"],
+        confidence=0.0,
+        reason=last_result.reason or "Model produced no parseable tag data after 2 attempts.",
+        validation_error=last_result.validation_error or "empty/unparseable model output after retries",
+    )
+
+
+def tag_keywords_for_sidecar(tag: TagResult, original_path: Path) -> list[str]:
+    keywords: list[str] = [tag.primary_label] if tag.primary_label else []
+    keywords.extend(tag.keywords)
+    keywords.extend(tag.traits.values())
+    for flag, label in (
+        ("is_explicit", "explicit"),
+        ("is_screenshot", "screenshot"),
+        ("is_document", "document"),
+        ("is_artwork", "artwork"),
+        ("is_screen_media", "screen_media"),
+        ("is_low_quality", "low_quality"),
+        ("is_meme_or_ad", "meme_or_ad"),
+    ):
+        if tag.content_flags.get(flag):
+            keywords.append(label)
+    keywords.append(original_path.suffix.lower().lstrip("."))
+    keywords.append(f"lm-sort-images:tag")
+
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for keyword in keywords:
+        normalized = " ".join(str(keyword).replace("_", " ").replace("/", " ").split()).strip()
+        if not normalized:
+            continue
+        key = normalized.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(normalized)
+    return cleaned
+
+
+def write_tag_xmp_sidecar(
+    *,
+    image_path: Path,
+    file_hash: str,
+    tag: TagResult,
+    duplicate_of: Path | None,
+) -> SidecarResult:
+    sidecar = sidecar_for_image(image_path)
+    label = tag.primary_label.replace("_", " ").title() if tag.primary_label else "Untagged"
+    description = tag.description or tag.reason
+    keywords = tag_keywords_for_sidecar(tag, image_path)
+    trait_text = ", ".join(f"{key}={value}" for key, value in tag.traits.items())
+    flag_text = ", ".join(key for key, value in tag.content_flags.items() if value)
+    instructions = (
+        f"{tag.reason} Confidence: {tag.confidence:.2f}. Traits: {trait_text}."
+        f" Flags: {flag_text or 'none'}. SHA-256: {file_hash}."
+    )
+    if duplicate_of:
+        instructions = f"{instructions} Duplicate of: {duplicate_of}."
+
+    args = [
+        "-overwrite_original_in_place",
+        f"-XMP-dc:Title={image_path.stem}",
+        f"-XMP-dc:Description={description}",
+        f"-XMP-dc:Source={image_path}",
+        f"-XMP-dc:Identifier=sha256:{file_hash}",
+        f"-XMP-xmp:Label={label}",
+        f"-XMP-xmp:CreatorTool=lm-sort-images {SCRIPT_VERSION}",
+        f"-XMP-xmp:MetadataDate={datetime.now(timezone.utc).isoformat()}",
+        f"-XMP-photoshop:Instructions={instructions}",
+    ]
+    if duplicate_of:
+        args.append(f"-XMP-dc:Relation=duplicate_of:{duplicate_of}")
+    for keyword in keywords:
+        args.append(f"-XMP-dc:Subject={keyword}")
+    for hierarchy in tag.hierarchical_subject or [tag.primary_label]:
+        if hierarchy:
+            args.append(f"-XMP-lr:HierarchicalSubject={hierarchy}")
+    args.append(str(sidecar))
+    run_exiftool(args)
+    return SidecarResult(path=sidecar, kind="xmp")
+
+
+def write_tag_json_sidecar(
+    *,
+    image_path: Path,
+    file_hash: str,
+    tag: TagResult,
+    duplicate_of: Path | None,
+) -> SidecarResult:
+    sidecar = json_sidecar_for_image(image_path)
+    payload = {
+        "creator_tool": f"lm-sort-images {SCRIPT_VERSION}",
+        "metadata_date": datetime.now(timezone.utc).isoformat(),
+        "mode": "tag_only",
+        "image_path": str(image_path),
+        "sha256": file_hash,
+        "duplicate_of": str(duplicate_of) if duplicate_of else None,
+        "tag": {
+            "description": tag.description,
+            "primary_label": tag.primary_label,
+            "keywords": tag.keywords,
+            "hierarchical_subject": tag.hierarchical_subject,
+            "traits": tag.traits,
+            "content_flags": tag.content_flags,
+            "confidence": tag.confidence,
+            "reason": tag.reason,
+            "validation_error": tag.validation_error,
+        },
+    }
+    sidecar.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    return SidecarResult(path=sidecar, kind="json")
+
+
+def write_tag_sidecar(
+    *,
+    image_path: Path,
+    file_hash: str,
+    tag: TagResult,
+    duplicate_of: Path | None,
+    dry_run: bool,
+    sidecar_format: str,
+) -> SidecarResult:
+    if dry_run or sidecar_format == "none":
+        return SidecarResult(path=None, kind="none")
+    if sidecar_format in {"xmp", "auto"}:
+        try:
+            return write_tag_xmp_sidecar(
+                image_path=image_path,
+                file_hash=file_hash,
+                tag=tag,
+                duplicate_of=duplicate_of,
+            )
+        except RuntimeError as exc:
+            if sidecar_format == "xmp":
+                raise
+            print(f"Warning: could not write XMP sidecar for {image_path}: {exc}; writing JSON sidecar instead.", file=sys.stderr)
+    return write_tag_json_sidecar(
+        image_path=image_path,
+        file_hash=file_hash,
+        tag=tag,
+        duplicate_of=duplicate_of,
+    )
+
+
+def log_tag_result(
+    *,
+    base_directory: Path,
+    image_path: Path,
+    file_hash: str,
+    tag: TagResult,
+    duplicate_of: Path | None,
+    dry_run: bool,
+    lock: threading.Lock,
+) -> None:
+    if dry_run:
+        return
+    log_dir = base_directory / CLASSIFICATIONS_DIR
+    entry = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "script_version": SCRIPT_VERSION,
+        "mode": "tag_only",
+        "image_path": str(image_path),
+        "sha256": file_hash,
+        "duplicate_of": str(duplicate_of) if duplicate_of else None,
+        "tag": {
+            "description": tag.description,
+            "primary_label": tag.primary_label,
+            "keywords": tag.keywords,
+            "hierarchical_subject": tag.hierarchical_subject,
+            "traits": tag.traits,
+            "content_flags": tag.content_flags,
+            "confidence": tag.confidence,
+            "reason": tag.reason,
+            "validation_error": tag.validation_error,
+        },
+    }
+    line = json.dumps(entry, sort_keys=True) + "\n"
+    with lock:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        with (log_dir / "classifications.jsonl").open("a", encoding="utf-8") as file:
+            file.write(line)
+
+
+def unique_destination(target_dir: Path, source: Path, *, rename_mode: str) -> Path:
+    suffix = source.suffix.lower()
+    if rename_mode == "uuid":
+        for _ in range(10_000):
+            candidate = target_dir / f"{uuid.uuid4()}{suffix}"
+            if not candidate.exists():
+                return candidate
+        raise RuntimeError(f"could not find unique destination for {source.name}")
+
+    base_name = sanitize_filename(source.stem)
+    extension = suffix or source.suffix
+    first = target_dir / f"{base_name}{extension}"
+    if not first.exists():
+        return first
+    for index in range(1, 10_000):
+        candidate = target_dir / f"{base_name}_{index:04d}{extension}"
+        if not candidate.exists():
+            return candidate
+    raise RuntimeError(f"could not find unique destination for {source.name}")
+
+
+def target_dir_for_classification(classification: Classification, base_directory: Path) -> Path:
+    target_path = Path(classification.target_relative_path)
+    if target_path.is_absolute() or ".." in target_path.parts:
+        raise RuntimeError(f"unsafe target relative path: {classification.target_relative_path}")
+    return base_directory / target_path
+
+
+def move_image(source: Path, target_dir: Path, *, dry_run: bool, rename_mode: str) -> Path:
+    destination = unique_destination(target_dir, source, rename_mode=rename_mode)
+    if not dry_run:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(source), str(destination))
+    return destination
+
+
+def volume_root_for(path: Path) -> Path | None:
+    """Return the /Volumes/<name> root for path, or None if path is not on an external volume."""
+    parts = path.resolve().parts
+    if len(parts) >= 3 and parts[1] == "Volumes":
+        return Path(parts[0], parts[1], parts[2])
+    return None
+
+
+def required_volume_roots(base_directory: Path, managed_roots: Iterable[Path]) -> list[Path]:
+    roots: set[Path] = set()
+    for path in (base_directory, *managed_roots):
+        root = volume_root_for(path)
+        if root is not None:
+            roots.add(root)
     return sorted(roots)
 
 
-def validate_target_volumes() -> bool:
-    missing = [root for root in required_volume_roots() if not root.is_dir()]
+def validate_target_volumes(base_directory: Path, managed_roots: Iterable[Path]) -> bool:
+    missing = [root for root in required_volume_roots(base_directory, managed_roots) if not root.is_dir()]
     if not missing:
         return True
-
     print("Refusing to move files because these volumes are not mounted:", file=sys.stderr)
     for root in missing:
         print(f"  {root}", file=sys.stderr)
@@ -757,49 +2822,303 @@ def validate_lm_studio_endpoint(endpoint: str) -> bool:
     return True
 
 
-def move_image(source: Path, target_dir: Path, dry_run: bool) -> Path:
-    destination = unique_destination(target_dir, source)
-    if not dry_run:
-        target_dir.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(source), str(destination))
-    return destination
-
-
-def lm_studio_settings(available_directories: dict[str, Path]) -> dict:
+def lm_studio_settings(
+    *,
+    catalog: FolderCatalog,
+    catalog_prompt_limit: int,
+    max_new_depth: int,
+    source_relative_path: str = "example.jpg",
+    source_context: str = "top_level_import",
+) -> dict[str, Any]:
     return {
         "system_prompt": SYSTEM_PROMPT,
-        "user_prompt": build_classification_prompt(available_directories),
+        "user_prompt": build_classification_prompt(
+            source_relative_path=source_relative_path,
+            source_context=source_context,
+            catalog=catalog,
+            catalog_prompt_limit=catalog_prompt_limit,
+            max_new_depth=max_new_depth,
+        ),
         "response_schema": RESPONSE_SCHEMA,
     }
 
 
+def add_album_to_catalog_if_eligible(
+    *,
+    catalog: FolderCatalog,
+    target_dir: Path,
+    base_directory: Path,
+    max_depth: int,
+    max_segment_chars: int,
+    include_source_roots_as_albums: bool,
+) -> None:
+    try:
+        rel = relative_posix(target_dir, base_directory)
+    except ValueError:
+        return
+    slug_path, error = normalize_folder_path(rel, max_depth=max_depth, max_segment_chars=max_segment_chars)
+    if error:
+        return
+    slug_path = canonicalize_album_path(slug_path)
+    if slug_path in catalog.by_slug_path:
+        return
+    if album_path_policy_reason(slug_path, allow_source_parent=include_source_roots_as_albums):
+        return
+    album_id = f"a{len(catalog.albums) + 1:03d}"
+    album = ExistingAlbum(
+        album_id=album_id,
+        path=target_dir,
+        relative_path=rel,
+        slug_path=slug_path,
+        image_count=1,
+        eligible=True,
+    )
+    catalog.albums[album_id] = album
+    catalog.by_slug_path[slug_path] = album
+    catalog.album_roots_to_skip.add(target_dir.resolve())
+
+
+def lm_studio_tag_settings() -> dict[str, Any]:
+    return {
+        "system_prompt": TAG_SYSTEM_PROMPT,
+        "user_prompt": build_tag_prompt(),
+        "response_schema": TAG_RESPONSE_SCHEMA,
+    }
+
+
+def run_tag_only(args: argparse.Namespace, directory: Path, managed_roots: set[Path]) -> int:
+    scan_excluded_roots: set[Path] = set(managed_roots)
+    already_processed_paths, processable_paths = scan_images_for_processing(
+        directory, args.recursive, scan_excluded_roots, limit=max(0, args.limit)
+    )
+
+    if args.skip_duplicate_check:
+        duplicate_index: dict[str, dict[str, Any]] = {}
+        print("Skipping duplicate-check hashing (--skip-duplicate-check).")
+    else:
+        duplicate_index = build_duplicate_index(roots=managed_roots, source_paths=processable_paths)
+        for path in already_processed_paths:
+            add_duplicate_anchor(duplicate_index, path)
+
+    if args.limit and len(processable_paths) > args.limit:
+        processable_paths = processable_paths[: args.limit]
+
+    describe_scan(directory, args.recursive, len(processable_paths))
+    workers = max(1, args.workers)
+    print(
+        f"Tag-only mode: workers={workers}; writing {args.sidecar_format} sidecars in place (no moves). "
+        f"model={args.model} endpoint={args.endpoint}"
+    )
+    if already_processed_paths:
+        print(f"Skipping {len(already_processed_paths)} already-processed image(s) with lm-sort-images sidecars.")
+    if duplicate_index:
+        print(f"Loaded {len(duplicate_index)} existing image hash(es) for duplicate checks.")
+
+    if processable_paths and not args.dry_run and not validate_lm_studio_endpoint(args.endpoint):
+        return 2
+
+    lock = threading.Lock()
+    counters = {
+        "processed": 0,
+        "tagged": 0,
+        "duplicates": 0,
+        "no_content": 0,
+        "corrupt": 0,
+        "errors": 0,
+    }
+    already_processed = len(already_processed_paths)
+
+    def process_one(path: Path) -> tuple[Path, TagResult | None, str, SidecarResult, Path | None, Exception | None]:
+        try:
+            file_hash = hash_file(path)
+            duplicate = duplicate_index.get(file_hash)
+            duplicate_of: Path | None = None
+            kind = "tagged"
+
+            if duplicate:
+                duplicate_of = duplicate["destination"]
+                tag = tag_result_for_duplicate(duplicate_of)
+                kind = "duplicate"
+            else:
+                try:
+                    prepared = encode_resized_image(path, args.max_side)
+                except RuntimeError as exc:
+                    tag = tag_result_for_corrupt(str(exc))
+                    kind = "corrupt"
+                else:
+                    if prepared.brightness < args.dark_threshold:
+                        tag = tag_result_for_no_content(prepared.brightness, args.dark_threshold)
+                        kind = "no_content"
+                    else:
+                        tag = tag_image(
+                            prepared.image_b64,
+                            prepared.mime_type,
+                            model=args.model,
+                            endpoint=args.endpoint,
+                            max_tokens=args.max_tokens,
+                            timeout=args.timeout,
+                            retries=max(0, args.retries),
+                            debug_model_output=args.debug_model_output,
+                            image_label=str(path),
+                        )
+
+            sidecar = write_tag_sidecar(
+                image_path=path,
+                file_hash=file_hash,
+                tag=tag,
+                duplicate_of=duplicate_of,
+                dry_run=args.dry_run,
+                sidecar_format=args.sidecar_format,
+            )
+            log_tag_result(
+                base_directory=directory,
+                image_path=path,
+                file_hash=file_hash,
+                tag=tag,
+                duplicate_of=duplicate_of,
+                dry_run=args.dry_run,
+                lock=lock,
+            )
+            if not duplicate:
+                duplicate_index[file_hash] = {"target_dir": path.parent, "destination": path}
+            return (path, tag, kind, sidecar, duplicate_of, None)
+        except Exception as exc:  # noqa: BLE001 - surface per-image errors without killing the pool
+            return (path, None, "error", SidecarResult(path=None, kind="none"), None, exc)
+
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            future_to_path = {executor.submit(process_one, path): path for path in processable_paths}
+            for future in as_completed(future_to_path):
+                path, tag, kind, sidecar, duplicate_of, exc = future.result()
+                with lock:
+                    counters["processed"] += 1
+                    if kind == "error":
+                        counters["errors"] += 1
+                        print(f"ERROR: {path}: {exc}", file=sys.stderr)
+                        continue
+                    if kind == "duplicate":
+                        counters["duplicates"] += 1
+                    elif kind == "no_content":
+                        counters["no_content"] += 1
+                    elif kind == "corrupt":
+                        counters["corrupt"] += 1
+                    else:
+                        counters["tagged"] += 1
+
+                    action = "WOULD TAG" if args.dry_run else "TAGGED"
+                    duplicate_detail = f" duplicate_of={duplicate_of}" if duplicate_of else ""
+                    sidecar_detail = f" sidecar={sidecar.path}" if sidecar.path else " sidecar=none"
+                    label = tag.primary_label if tag else ""
+                    confidence = tag.confidence if tag else 0.0
+                    reason = tag.reason if tag else ""
+                    print(
+                        f"{action} {kind} {confidence:.2f}: {path}{sidecar_detail}{duplicate_detail} "
+                        f"label={label} keywords={len(tag.keywords) if tag else 0} ({reason})"
+                    )
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        return 130
+
+    print(
+        f"Done. processed={counters['processed']} tagged={counters['tagged']} "
+        f"duplicates={counters['duplicates']} no_content={counters['no_content']} "
+        f"corrupt={counters['corrupt']} already_processed={already_processed} "
+        f"errors={counters['errors']}"
+    )
+    return 1 if counters["errors"] else 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Classify and sort images in the current directory with LM Studio."
+        description=(
+            "Organize images into photo-library albums by media type, capture context, and visual style, "
+            "or tag them in place with rich metadata (--tag-only) for search/filter in a DAM."
+        ),
     )
     parser.add_argument("--version", action="version", version=f"lm-sort-images {SCRIPT_VERSION}")
-    parser.add_argument(
-        "directory",
-        nargs="?",
-        default=".",
-        help="Directory to process. Defaults to the current directory.",
-    )
+    parser.add_argument("directory", nargs="?", default=".", help="Directory to process. Defaults to current directory.")
     parser.add_argument("--model", default=DEFAULT_MODEL, help=f"LM Studio model name. Default: {DEFAULT_MODEL}")
     parser.add_argument("--endpoint", default=LM_STUDIO_URL, help=f"LM Studio chat completions URL. Default: {LM_STUDIO_URL}")
     parser.add_argument("--max-side", type=int, default=MAX_SIDE, help=f"Resize longest image side to this many pixels. Default: {MAX_SIDE}")
     parser.add_argument("--max-tokens", type=int, default=MAX_TOKENS, help=f"Maximum output tokens per classification. Default: {MAX_TOKENS}")
-    parser.add_argument("--min-confidence", type=float, default=0.0, help="Skip classifications below this confidence. Default: 0")
-    parser.add_argument("--dark-threshold", type=float, default=8.0, help="Skip images with average brightness below this value. Default: 8")
+    parser.add_argument("--min-confidence", type=float, default=0.25, help="Below this, use a fallback album unless --strict-review is active. Default: 0.25")
+    parser.add_argument("--dark-threshold", type=float, default=8.0, help="Route images with average brightness below this value to no_content. Default: 8")
     parser.add_argument("--recursive", action="store_true", help="Process subdirectories recursively.")
-    parser.add_argument("--dry-run", action="store_true", help="Print decisions without moving files.")
+    parser.add_argument(
+        "--include-album-folders",
+        action="store_true",
+        help="When --recursive is used, also process images inside detected destination album folders. Default: skip albums to avoid re-sorting organized folders.",
+    )
+    parser.add_argument(
+        "--skip-source-folders",
+        action="store_true",
+        help="When --recursive is used, skip source/container folders such as Internet or Downloads. Default: process them as input but never as destination parents.",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="Print decisions without moving files or writing sidecars.")
     parser.add_argument("--limit", type=int, default=0, help="Stop after this many images. Default: no limit.")
     parser.add_argument("--timeout", type=int, default=120, help="HTTP timeout per image in seconds. Default: 120")
+    parser.add_argument("--retries", type=int, default=1, help="Retry failed LM Studio requests this many times. Default: 1")
     parser.add_argument("--sleep", type=float, default=0.0, help="Seconds to sleep between model calls. Default: 0")
-    parser.add_argument("--debug-model-output", action="store_true", help="Print raw model responses and parsed categories.")
+    parser.add_argument("--debug-model-output", action="store_true", help="Print raw model responses and parsed album decisions.")
+    parser.add_argument("--folder-catalog-depth", type=int, default=3, help="Maximum existing-folder depth to consider as albums. Default: 3")
+    parser.add_argument("--catalog-prompt-limit", type=int, default=150, help="Maximum existing albums listed in the prompt. Default: 150")
+    parser.add_argument("--max-new-depth", type=int, default=2, help="Maximum depth for model-created album paths. Default: 2")
+    parser.add_argument("--max-segment-chars", type=int, default=48, help="Maximum characters per normalized folder segment. Default: 48")
+    parser.add_argument(
+        "--include-subject-albums",
+        action="store_true",
+        help="Include legacy subject/micro-scene folders such as dog_naps or porsche as reusable albums. Default: omit them.",
+    )
+    parser.add_argument(
+        "--allow-source-parent",
+        action="store_true",
+        help="Allow albums under source/container parents such as Internet. Default: refuse this.",
+    )
+    parser.add_argument(
+        "--strict-review",
+        action="store_true",
+        help="Respect model review decisions and low-confidence review routing. Default: use style-level fallback albums for normal images.",
+    )
+    parser.add_argument("--review-folder", default=DEFAULT_REVIEW_FOLDER, help=f"Review folder. Default: {DEFAULT_REVIEW_FOLDER}")
+    parser.add_argument("--duplicates-folder", default=DEFAULT_DUPLICATES_FOLDER, help=f"Duplicate output folder. Default: {DEFAULT_DUPLICATES_FOLDER}")
+    parser.add_argument("--no-content-folder", default=DEFAULT_NO_CONTENT_FOLDER, help=f"Blank/low-content output folder. Default: {DEFAULT_NO_CONTENT_FOLDER}")
+    parser.add_argument("--corrupt-folder", default=DEFAULT_CORRUPT_FOLDER, help=f"Unreadable/corrupt-image output folder. Default: {DEFAULT_CORRUPT_FOLDER}")
+    parser.add_argument("--uncertain-folder", default=DEFAULT_UNCERTAIN_FOLDER, help=f"Uncertain album output folder. Default: {DEFAULT_UNCERTAIN_FOLDER}")
+    parser.add_argument(
+        "--sidecar-format",
+        choices=["auto", "xmp", "json", "none"],
+        default="auto",
+        help="Metadata sidecar format. auto writes XMP with exiftool when available, else JSON. Default: auto",
+    )
+    parser.add_argument(
+        "--rename",
+        choices=["uuid", "keep"],
+        default="uuid",
+        help="Destination filename policy. uuid avoids collisions and leaking original names; keep preserves a sanitized filename. Default: uuid",
+    )
     parser.add_argument(
         "--print-lm-studio-settings",
         action="store_true",
         help="Print the system prompt, user prompt, and JSON schema for LM Studio, then exit.",
+    )
+    parser.add_argument(
+        "--tag-only",
+        action="store_true",
+        help="Tag-only mode: write rich XMP/JSON sidecars in place and do not move files. Uses a new tag schema and prompt, and runs model calls through an async worker pool. Default: off (folder-sort mode).",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=3,
+        help="Number of concurrent model-call workers in --tag-only mode. Tune to your model server's capacity. Default: 3",
+    )
+    parser.add_argument(
+        "--skip-duplicate-check",
+        action="store_true",
+        help=(
+            "Skip hashing existing images for duplicate detection. Much faster for quick tests "
+            "(e.g. --limit 1) or very large libraries, at the cost of not catching duplicates. Default: off"
+        ),
     )
     args = parser.parse_args()
 
@@ -808,142 +3127,232 @@ def main() -> int:
         print(f"Not a directory: {directory}", file=sys.stderr)
         return 2
 
-    available_directories = collect_available_directories(directory)
+    managed_roots = build_managed_roots(
+        directory,
+        review_folder=args.review_folder,
+        duplicates_folder=args.duplicates_folder,
+        no_content_folder=args.no_content_folder,
+        corrupt_folder=args.corrupt_folder,
+        uncertain_folder=args.uncertain_folder,
+    )
+
+    if args.tag_only:
+        if args.print_lm_studio_settings:
+            print(json.dumps(lm_studio_tag_settings(), indent=2, sort_keys=True))
+            return 0
+        if not args.dry_run and not validate_target_volumes(directory, managed_roots):
+            return 2
+        return run_tag_only(args, directory, managed_roots)
+
+    print(f"Building existing album catalog under {directory} (max depth {max(1, args.folder_catalog_depth)})...")
+    catalog_start = time.monotonic()
+    catalog = collect_existing_albums(
+        directory,
+        max_depth=max(1, args.folder_catalog_depth),
+        max_segment_chars=max(8, args.max_segment_chars),
+        managed_roots=managed_roots,
+        include_subject_albums=args.include_subject_albums,
+        include_source_roots_as_albums=args.allow_source_parent,
+    )
+    print(f"Album catalog built in {time.monotonic() - catalog_start:.1f}s.")
+
     if args.print_lm_studio_settings:
-        print(json.dumps(lm_studio_settings(available_directories), indent=2))
+        settings = lm_studio_settings(
+            catalog=catalog,
+            catalog_prompt_limit=args.catalog_prompt_limit,
+            max_new_depth=max(1, args.max_new_depth),
+        )
+        print(json.dumps(settings, indent=2, sort_keys=True))
         return 0
 
-    if not args.dry_run and not validate_target_volumes():
+    if not args.dry_run and not validate_target_volumes(directory, managed_roots):
         return 2
 
-    output_dirs = configured_output_dirs(directory)
-    scan_excluded_roots = output_dirs if args.recursive else set()
-    image_paths = list(iter_images(directory, args.recursive, excluded_roots=scan_excluded_roots))
-    sidecar_state = {path: has_lm_sort_sidecar(path) for path in image_paths}
-    already_processed_paths = [path for path, processed in sidecar_state.items() if processed]
-    processable_paths = [path for path in image_paths if not sidecar_state[path]]
-    duplicate_index = build_duplicate_index(
-        base_directory=directory,
-        available_directories=available_directories,
-        source_paths=processable_paths,
+    scan_excluded_roots: set[Path] = set(managed_roots)
+    if args.recursive and not args.include_album_folders:
+        scan_excluded_roots.update(catalog.album_roots_to_skip)
+    if args.recursive and args.skip_source_folders:
+        scan_excluded_roots.update(catalog.source_roots)
+
+    already_processed_paths, processable_paths = scan_images_for_processing(
+        directory, args.recursive, scan_excluded_roots, limit=max(0, args.limit)
     )
-    for path in already_processed_paths:
-        add_duplicate_anchor(duplicate_index, path)
+
+    if args.skip_duplicate_check:
+        duplicate_index: dict[str, dict[str, Any]] = {}
+        print("Skipping duplicate-check hashing (--skip-duplicate-check).")
+    else:
+        duplicate_roots = set(catalog.all_existing_paths)
+        duplicate_roots.update(managed_roots)
+        duplicate_index = build_duplicate_index(roots=duplicate_roots, source_paths=processable_paths)
+        for path in already_processed_paths:
+            add_duplicate_anchor(duplicate_index, path)
 
     describe_scan(directory, args.recursive, len(processable_paths))
-    if args.recursive:
-        existing_output_dirs = sorted(path for path in scan_excluded_roots if path.is_dir())
-        if existing_output_dirs:
-            formatted = ", ".join(str(path) for path in existing_output_dirs)
-            print(f"Skipping managed output folder(s): {formatted}")
+    print(
+        f"Existing album catalog: {len(catalog.albums)} reusable album(s); "
+        f"{len(catalog.omitted)} source/container/legacy-subject folder(s) withheld as destinations."
+    )
+    if catalog.source_roots and not args.allow_source_parent:
+        formatted = ", ".join(str(path) for path in sorted(catalog.source_roots)[:8])
+        suffix = "" if len(catalog.source_roots) <= 8 else f", ... +{len(catalog.source_roots) - 8} more"
+        print(f"Source folders will not be destination parents: {formatted}{suffix}")
+    if args.recursive and scan_excluded_roots:
+        existing_excluded_roots = sorted(path for path in scan_excluded_roots if path.is_dir())
+        if existing_excluded_roots:
+            formatted = ", ".join(str(path) for path in existing_excluded_roots[:12])
+            suffix = "" if len(existing_excluded_roots) <= 12 else f", ... +{len(existing_excluded_roots) - 12} more"
+            print(f"Skipping managed/existing-album folder(s): {formatted}{suffix}")
     if already_processed_paths:
-        print(
-            f"Skipping {len(already_processed_paths)} already-processed image(s) "
-            "with lm-sort-images sidecars."
-        )
+        print(f"Skipping {len(already_processed_paths)} already-processed image(s) with lm-sort-images sidecars.")
     if duplicate_index:
         print(f"Loaded {len(duplicate_index)} existing image hash(es) for duplicate checks.")
+
     endpoint_checked = False
-    processed = moved = skipped = duplicates = errors = 0
+    processed = moved = duplicates = reviewed = fallbacks = errors = 0
     already_processed = len(already_processed_paths)
 
     for path in processable_paths:
         if args.limit and processed >= args.limit:
             break
         processed += 1
+        duplicate_of: Path | None = None
 
         try:
             file_hash = hash_file(path)
-            prepared = encode_resized_image(path, args.max_side)
             duplicate = duplicate_index.get(file_hash)
-            duplicate_of = None
+            source_context = infer_source_context(path, directory, catalog)
+            try:
+                source_relative_path = relative_posix(path, directory)
+            except ValueError:
+                source_relative_path = path.name
 
             if duplicate:
                 duplicate_of = duplicate["destination"]
-                result = duplicate_classification(duplicate_of)
-                target_dir = duplicate_target_dir(directory)
+                result = duplicate_classification(duplicate_of, duplicates_folder=args.duplicates_folder)
                 duplicates += 1
-            elif prepared.brightness < args.dark_threshold:
-                result = Classification(
-                    category="no_content",
-                    confidence=1.0,
-                    reason="Image is below the brightness threshold and has no usable visible content.",
-                    metadata={
-                        "description": "Nearly all-black or content-free image.",
-                        "keywords": ["no_content", "blank", "dark", "corrupt"],
-                    },
-                )
-                target_dir = target_dir_for_category(
-                    result.category, available_directories, directory
-                )
             else:
-                if not endpoint_checked:
-                    if not validate_lm_studio_endpoint(args.endpoint):
-                        return 2
-                    endpoint_checked = True
-                result = classify_image(
-                    prepared.image_b64,
-                    prepared.mime_type,
-                    available_directories=available_directories,
-                    model=args.model,
-                    endpoint=args.endpoint,
-                    max_tokens=args.max_tokens,
-                    timeout=args.timeout,
-                    debug_model_output=args.debug_model_output,
-                )
+                try:
+                    prepared = encode_resized_image(path, args.max_side)
+                except RuntimeError as exc:
+                    result = corrupt_classification(corrupt_folder=args.corrupt_folder, error=str(exc))
+                else:
+                    if prepared.brightness < args.dark_threshold:
+                        result = no_content_classification(
+                            no_content_folder=args.no_content_folder,
+                            brightness=prepared.brightness,
+                            threshold=args.dark_threshold,
+                        )
+                    else:
+                        if not endpoint_checked:
+                            if not validate_lm_studio_endpoint(args.endpoint):
+                                return 2
+                            endpoint_checked = True
+                        result = classify_image(
+                            prepared.image_b64,
+                            prepared.mime_type,
+                            source_relative_path=source_relative_path,
+                            source_context=source_context,
+                            catalog=catalog,
+                            model=args.model,
+                            endpoint=args.endpoint,
+                            max_tokens=args.max_tokens,
+                            timeout=args.timeout,
+                            retries=max(0, args.retries),
+                            debug_model_output=args.debug_model_output,
+                            catalog_prompt_limit=args.catalog_prompt_limit,
+                            max_new_depth=max(1, args.max_new_depth),
+                            max_segment_chars=max(8, args.max_segment_chars),
+                            uncertain_folder=args.uncertain_folder,
+                            allow_source_parent=args.allow_source_parent,
+                            strict_review=args.strict_review,
+                        )
 
-                target_dir = target_dir_for_category(
-                    result.category, available_directories, directory
-                )
+            if result.confidence < args.min_confidence and result.folder_action not in {"duplicate", "no_content", "corrupt"}:
+                if args.strict_review:
+                    result = folder_for_uncertain(
+                        f"Low-confidence model decision routed to review. Original: {result.reason}",
+                        uncertain_folder=args.uncertain_folder,
+                        confidence=result.confidence,
+                        metadata=result.metadata,
+                        album_traits=result.album_traits,
+                        raw_response=result.raw_response,
+                        validation_error=f"confidence {result.confidence:.2f} below threshold {args.min_confidence:.2f}",
+                    )
+                else:
+                    fallback_path = infer_fallback_album(
+                        metadata=result.metadata,
+                        traits=result.album_traits,
+                        raw_album_path=result.raw_album_path or result.target_relative_path,
+                        source_context=source_context,
+                    )
+                    result = replace(
+                        result,
+                        target_relative_path=fallback_path,
+                        confidence=max(result.confidence, 0.45),
+                        folder_action="fallback_album",
+                        reason=f"Low-confidence decision normalized to fallback album. Original: {result.reason}",
+                        validation_error=f"confidence {result.confidence:.2f} below threshold {args.min_confidence:.2f}",
+                    )
 
-            if not result.category:
-                errors += 1
-                raw_detail = f" raw_category={result.raw_category!r}" if result.raw_category else ""
-                print(
-                    f"ERROR invalid model category: {path} "
-                    f"({result.reason}){raw_detail}",
-                    file=sys.stderr,
-                )
-                if result.raw_response:
-                    print(f"  raw response: {result.raw_response}", file=sys.stderr)
-                continue
+            if result.folder_action == "review":
+                reviewed += 1
+            if result.folder_action == "fallback_album":
+                fallbacks += 1
 
-            if result.confidence < args.min_confidence:
-                skipped += 1
-                raw_detail = f" raw_category={result.raw_category!r}" if result.raw_category else ""
-                print(
-                    f"SKIP {result.category} {result.confidence:.2f}: {path} "
-                    f"({result.reason}){raw_detail}"
-                )
-                continue
-
-            if target_dir is None:
-                skipped += 1
-                print(f"SKIP {result.category} {result.confidence:.2f}: {path}")
-                continue
-
-            destination = move_image(path, target_dir, args.dry_run)
-            sidecar = write_xmp_sidecar(
+            target_dir = target_dir_for_classification(result, directory)
+            destination = move_image(path, target_dir, dry_run=args.dry_run, rename_mode=args.rename)
+            sidecar_action = "move" if args.sidecar_format == "none" else "remove"
+            relocated_sidecars = handle_source_sidecars(
+                path,
+                destination,
+                action=sidecar_action,
+                dry_run=args.dry_run,
+            )
+            sidecar = write_metadata_sidecar(
                 destination=destination,
                 original_path=path,
                 file_hash=file_hash,
                 classification=result,
                 duplicate_of=duplicate_of,
                 dry_run=args.dry_run,
+                sidecar_format=args.sidecar_format,
+            )
+            log_classification(
+                base_directory=directory,
+                source=path,
+                destination=destination,
+                file_hash=file_hash,
+                classification=result,
+                duplicate_of=duplicate_of,
+                dry_run=args.dry_run,
             )
             moved += 1
+
             if not duplicate:
-                duplicate_index[file_hash] = {
-                    "target_dir": target_dir,
-                    "destination": destination,
-                }
-                if result.category not in CATEGORIES:
-                    available_directories.setdefault(result.category, target_dir)
+                duplicate_index[file_hash] = {"target_dir": target_dir, "destination": destination}
+                if not args.dry_run and target_dir.is_dir() and not is_managed_path(target_dir, managed_roots):
+                    add_album_to_catalog_if_eligible(
+                        catalog=catalog,
+                        target_dir=target_dir,
+                        base_directory=directory,
+                        max_depth=max(args.folder_catalog_depth, args.max_new_depth),
+                        max_segment_chars=max(8, args.max_segment_chars),
+                        include_source_roots_as_albums=args.allow_source_parent,
+                    )
+
             action = "WOULD MOVE" if args.dry_run else "MOVED"
             duplicate_detail = f" duplicate_of={duplicate_of}" if duplicate_of else ""
+            sidecar_detail = f" sidecar={sidecar.path}" if sidecar.path else " sidecar=none"
+            if relocated_sidecars:
+                verb = "relocate" if sidecar_action == "move" else "remove"
+                sidecar_detail += f" {verb}_source_sidecars={','.join(str(p) for p in relocated_sidecars)}"
+            validation_detail = f" validation={result.validation_error!r}" if result.validation_error else ""
+            traits_detail = ",".join(f"{k}={v}" for k, v in result.album_traits.items())
             print(
-                f"{action} {result.category} {result.confidence:.2f}: "
-                f"{path} -> {destination} sidecar={sidecar}{duplicate_detail} ({result.reason})"
+                f"{action} {result.folder_action} {result.confidence:.2f}: "
+                f"{path} -> {destination}{sidecar_detail}{duplicate_detail}{validation_detail} "
+                f"traits=[{traits_detail}] ({result.reason})"
             )
 
             if args.sleep:
@@ -956,7 +3365,7 @@ def main() -> int:
             print(f"ERROR: {path}: {exc}", file=sys.stderr)
 
     print(
-        f"Done. processed={processed} moved={moved} skipped={skipped} "
+        f"Done. processed={processed} moved={moved} reviewed={reviewed} fallbacks={fallbacks} "
         f"already_processed={already_processed} duplicates={duplicates} errors={errors}"
     )
     return 1 if errors else 0

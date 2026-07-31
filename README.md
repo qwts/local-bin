@@ -7,7 +7,7 @@ Personal `~/.bin` scripts for image-pipeline work, file renaming, rsync helpers,
 ## Setup
 
 ```bash
-git clone git@github.com:qwtm/home-bin.git ~/.bin
+git clone git@github.com:qwts/home-bin.git ~/.bin
 ```
 
 Add `~/.bin` to your `PATH` in `~/.zshrc` or `~/.zprofile`:
@@ -53,9 +53,10 @@ Scripts for detecting, cleaning, and syncing images. They share `trash_util.py` 
 
 | Script | Description |
 |---|---|
-| `detect-grey-block-corruption` | Detect images with horizontal grey-block corruption (JPEG, PNG, WebP, TIFF, AVIF, HEIC/HEIF, RAW). Prints results to stdout; exits non-zero if any corrupt files are found. |
+| `detect-grey-block-corruption` | Detect images with horizontal grey-block corruption (JPEG, PNG, WebP, TIFF, AVIF, HEIC/HEIF, RAW). Prints results to stdout; exits non-zero if any corrupt files are found. Fails fast when HEIC files are present and `pillow-heif` is missing. |
 | `clean-corrupt-images` | Scan a directory tree and move grey-block corrupt images (and their XMP sidecars) to the Trash. Supports `--dry-run`, `--resume` via state file, and `--trash-dir` for external-drive quarantine. |
 | `clean-orphan-sidecars` | Move XMP and `lm-sort-images` JSON sidecars to the Trash when no matching media file exists in the same folder. |
+| `junk-filter-images` | Relocate likely junk images (tiny thumbnails, tracking pixels, blank placeholders, video stills, corrupt files) into a review folder using weighted heuristics. Supports `--dry-run`, `--mode copy`, and `--workers`. |
 | `rsync-clean-images` | Rsync only images that pass the grey-block corruption check. Processes each immediate subfolder independently before moving on. |
 | `trash_util.py` | Shared module: move files to macOS Trash (`/usr/bin/trash`) or a user-specified directory. Imported by the other pipeline scripts. |
 
@@ -67,10 +68,19 @@ Scripts that classify and sort images using a local [LM Studio](https://lmstudio
 
 | Script | Description |
 |---|---|
-| `lm-sort-images` | Classify images in the current directory into fixed category folders (portraits, concerts, screenshots, etc.) using an LM Studio vision model. Writes XMP sidecars and an audit log. Supports `--dry-run`, `--recursive`, `--resume`, `--sleep`. |
-| `lm-sort-images-dynamic.py` | Like `lm-sort-images` but organizes by album-level media type and visual style rather than narrow subject labels. Avoids subject-specific folder names; keeps subject detail in sidecars and the audit log. |
+| `lm-sort-images` | Policy-driven organizer: sorts by album-level media type, capture context, and visual style instead of narrow subject labels. Reuses existing albums by catalog ID, writes XMP sidecars and an audit log. Supports `--dry-run`, `--recursive`, `--resume`, `--sleep`, `--limit`. |
+| `move-keyworded-images` | Move images whose co-located XMP sidecar has keywords written by `lm-sort-images` (image + `.xmp` and `.lm-sort-images.json` sidecars travel together). Supports `--dry-run`, `--recursive`, `--dest`, `--flat`, `--copy`, `--match KEYWORD`, and `--any-keywords`. |
 
-Both default to model `gemma-4-e4b`. Override with `--model <name>`.
+Default model is `gemma-4-e4b`. Override with `--model <name>`.
+
+---
+
+## Vision / media utilities
+
+| Script | Description |
+|---|---|
+| `ollama-vl` | Query a local Ollama vision-language model via its OpenAI-compatible API. Stdlib only. |
+| `m3u8_grabber.py` | Tkinter GUI that uses `yt-dlp` to grab videos from page URLs (clipboard watch, gallery of related pages, VLC playback). Requires `ffmpeg`, `vlc`, and `yt-dlp` via brew. |
 
 ---
 
@@ -107,10 +117,12 @@ Both default to model `gemma-4-e4b`. Override with `--model <name>`.
 | Dependency | Used by |
 |---|---|
 | Python 3.11+ | All `.py` scripts and extensionless Python scripts |
-| [Pillow](https://python-pillow.org) | `detect-grey-block-corruption`, `clean-corrupt-images`, `rsync-clean-images`, `lm-sort-images`, `lm-sort-images-dynamic.py` |
+| [Pillow](https://python-pillow.org) | `detect-grey-block-corruption`, `clean-corrupt-images`, `rsync-clean-images`, `lm-sort-images`, `junk-filter-images` |
 | [pillow-heif](https://github.com/bigcat88/pillow_heif) | HEIC/HEIF support in the above |
 | [rawpy](https://letmaik.github.io/rawpy) | RAW format support (ARW, NEF, DNG, CR2, …) |
 | [numpy](https://numpy.org) | Grey-block detection algorithm |
-| [requests](https://docs.python-requests.org) | `lm-sort-images`, `lm-sort-images-dynamic.py` |
+| [requests](https://docs.python-requests.org) | `lm-sort-images` |
 | [exiftool](https://exiftool.org) | `rename-to-uuid`, `rename_date.sh`, `rename_to_sha256.sh` |
-| [LM Studio](https://lmstudio.ai) | `lm-sort-images`, `lm-sort-images-dynamic.py` |
+| [LM Studio](https://lmstudio.ai) | `lm-sort-images` |
+| [Ollama](https://ollama.com) | `ollama-vl` |
+| ffmpeg, vlc, yt-dlp | `m3u8_grabber.py` |
