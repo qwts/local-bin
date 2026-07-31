@@ -138,6 +138,26 @@ upload_ssh_keys() {
     upload_ssh_key_as signing "${title}-signing"
 }
 
+configure_git_identity() {
+    local login user_id email
+    login="$(gh api user --jq .login)"
+    user_id="$(gh api user --jq .id)"
+    if [[ -z "$login" || -z "$user_id" ]]; then
+        echo "Error: could not read GitHub login/id for git identity" >&2
+        exit 1
+    fi
+
+    # Login only (not profile display name) + private noreply email.
+    email="${user_id}+${login}@users.noreply.github.com"
+
+    git config --global user.name "$login"
+    git config --global user.email "$email"
+
+    echo "Configured Git identity (login + private GitHub noreply):"
+    echo "  user.name=$(git config --global --get user.name)"
+    echo "  user.email=$(git config --global --get user.email)"
+}
+
 configure_git_ssh_signing() {
     git config --global gpg.format ssh
     git config --global user.signingkey "$PUB_PATH"
@@ -247,6 +267,7 @@ ensure_ssh_config
 add_key_to_agent
 ensure_gh_auth
 upload_ssh_keys
+configure_git_identity
 configure_git_ssh_signing
 
 echo "GitHub CLI setup complete."
