@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KEY_PATH="${HOME}/.ssh/id_rsa_github"
 PUB_PATH="${KEY_PATH}.pub"
 SSH_CONFIG="${HOME}/.ssh/config"
+REPO_AUTHORIZED_KEYS="$REPO_ROOT/new-machine/ssh/authorized_keys"
+LOCAL_AUTHORIZED_KEYS="${HOME}/.ssh/authorized_keys"
+AUTHORIZED_KEYS_BEGIN="# BEGIN home-bin new-machine"
+AUTHORIZED_KEYS_END="# END home-bin new-machine"
 
 ensure_brew_on_path() {
     if command -v brew >/dev/null 2>&1; then
@@ -146,6 +151,77 @@ configure_git_ssh_signing() {
     echo "  tag.gpgSign=$(git config --global --get tag.gpgSign)"
 }
 
+append_pubkey_to_repo_authorized_keys() {
+    local key_body pub
+    key_body="$(awk '{print $2}' "$PUB_PATH")"
+    pub="$(tr -d '\r\n' <"$PUB_PATH")"
+    if [[ -z "$key_body" || -z "$pub" ]]; then
+        echo "Error: could not read public key from $PUB_PATH" >&2
+        exit 1
+    fi
+
+    mkdir -p "$(dirname "$REPO_AUTHORIZED_KEYS")"
+    if [[ ! -f "$REPO_AUTHORIZED_KEYS" ]]; then
+        cat >"$REPO_AUTHORIZED_KEYS" <<'EOF'
+# Public keys for host-to-host SSH among your machines.
+# Managed by new-machine/setup-gh — commit and push after a new key is appended.
+EOF
+    fi
+
+    if grep -Fq "$key_body" "$REPO_AUTHORIZED_KEYS"; then
+        echo "Public key already in repo authorized_keys"
+        return 0
+    fi
+
+    {
+        printf '# %s %s\n' "$(hostname -s)" "$(date +%Y-%m-%d)"
+        printf '%s\n' "$pub"
+    } >>"$REPO_AUTHORIZED_KEYS"
+
+    echo "Appended public key to $REPO_AUTHORIZED_KEYS"
+    echo "Commit and push home-bin so other machines can install this key."
+}
+
+sync_local_authorized_keys() {
+    local outside tmp
+    mkdir -p "${HOME}/.ssh"
+    chmod 700 "${HOME}/.ssh"
+
+    if [[ ! -f "$REPO_AUTHORIZED_KEYS" ]]; then
+        echo "Error: missing $REPO_AUTHORIZED_KEYS" >&2
+        exit 1
+    fi
+
+    outside="$(mktemp)"
+    tmp="$(mktemp)"
+    # shellcheck disable=SC2064
+    trap 'rm -f "$outside" "$tmp"' RETURN
+
+    if [[ -f "$LOCAL_AUTHORIZED_KEYS" ]]; then
+        awk -v b="$AUTHORIZED_KEYS_BEGIN" -v e="$AUTHORIZED_KEYS_END" '
+            $0 == b { skip = 1; next }
+            $0 == e { skip = 0; next }
+            !skip { print }
+        ' "$LOCAL_AUTHORIZED_KEYS" >"$outside"
+    else
+        : >"$outside"
+    fi
+
+    {
+        if [[ -s "$outside" ]]; then
+            cat "$outside"
+            printf '\n'
+        fi
+        printf '%s\n' "$AUTHORIZED_KEYS_BEGIN"
+        cat "$REPO_AUTHORIZED_KEYS"
+        printf '%s\n' "$AUTHORIZED_KEYS_END"
+    } >"$tmp"
+
+    mv "$tmp" "$LOCAL_AUTHORIZED_KEYS"
+    chmod 600 "$LOCAL_AUTHORIZED_KEYS"
+    echo "Updated $LOCAL_AUTHORIZED_KEYS from repo authorized_keys"
+}
+
 if ! ensure_brew_on_path; then
     echo "Error: brew required — run new-machine/setup-brew first" >&2
     exit 1
@@ -165,6 +241,8 @@ gh config set git_protocol ssh -h github.com
 echo "Configured: git_protocol=ssh (github.com)"
 
 ensure_ssh_key
+append_pubkey_to_repo_authorized_keys
+sync_local_authorized_keys
 ensure_ssh_config
 add_key_to_agent
 ensure_gh_auth
