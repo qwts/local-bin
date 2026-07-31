@@ -26,6 +26,18 @@ pip install -r ~/.bin/requirements.txt
 
 Activate the venv before running any Python image-pipeline script, or prefix with `source ~/.bin/.lm-sort-images-venv/bin/activate &&`.
 
+### New machine bootstrap
+
+After cloning on a fresh Mac:
+
+```bash
+~/.bin/new-machine/setup-brew
+~/.bin/new-machine/setup-zsh
+~/.bin/new-machine/setup-git-hooks
+```
+
+`setup-brew` installs Homebrew if missing (the installer wires `brew shellenv` into your shell when needed). `setup-git-hooks` installs gitleaks via brew, then sets `core.hooksPath` to `new-machine/git-hooks/` so pre-commit runs `gitleaks protect --staged` before each commit. `setup-zsh` installs starter `~/.zshenv`, `~/.zprofile`, and `~/.zshrc` (adds `~/.bin` to `PATH`) only when each file is missing; existing files are never overwritten. All setup scripts are safe to re-run.
+
 ### exiftool (required by rename scripts)
 
 ```bash
@@ -68,7 +80,6 @@ Both default to model `gemma-4-e4b`. Override with `--model <name>`.
 | `rename-to-uuid` | Rename image/video files to UUID-based filenames, write XMP sidecars preserving the original name, and optionally fix extensions based on actual file type (`--fix-extension`). Non-media files go to `lost+found/`. Requires `exiftool`. |
 | `rename_date.sh` | Rename files to `<exif-date>_<uuid>.<ext>` using exiftool. Shallow scan (depth 1 in current directory). |
 | `rename_to_sha256.sh` | Rename files to their SHA-256 hash with corrected extension, then move to `./completed/`. Handles RAW formats that `file` misidentifies. |
-| `rename_cd_files.py` | Sanitize music-zip filenames to lowercase, alphanumeric + `_.,` only. |
 
 ---
 
@@ -78,15 +89,15 @@ Both default to model `gemma-4-e4b`. Override with `--model <name>`.
 |---|---|
 | `rmv.sh` | Rsync-move: copy files from source to destination with `--checksum`, then delete source files only after each transfer is verified. Handles `Ctrl-C` safely (source files are never deleted unless the rsync succeeded). |
 | `rsync-clean-images` | See Image Pipeline above. |
-| `rsync-folders` | Rsync a sequence of numbered subdirectories (`Group N`) from a source parent into a destination. Supports `skip` mode (`--ignore-existing`). |
 
 ---
 
-## Utility
+## Files / directory tree
 
 | Script | Description |
 |---|---|
-| `url-walk` | Enumerate URLs by incrementing or decrementing a captured number in a URL, check each for existence via HTTP, and append found URLs to an output file. Supports `--up`, `--down`, custom step, concurrency, and rate-limiting. |
+| `flatten-tree` | Flatten a directory tree by encoding path segments into filenames (`dir1/dir2/file.jpg` → `dir1.dir2.file.jpg`). Pass `dry` as the first argument for a dry run. |
+| `unflatten-tree` | Reverse `flatten-tree`: restore nested folders from dot-separated names (`Author.Book.Title.epub` → `Author/Book/Title.epub`). Optional args: extension (default `epub`), output directory (default `./restored_library`). |
 
 ---
 
@@ -99,6 +110,6 @@ Both default to model `gemma-4-e4b`. Override with `--model <name>`.
 | [pillow-heif](https://github.com/bigcat88/pillow_heif) | HEIC/HEIF support in the above |
 | [rawpy](https://letmaik.github.io/rawpy) | RAW format support (ARW, NEF, DNG, CR2, …) |
 | [numpy](https://numpy.org) | Grey-block detection algorithm |
-| [requests](https://docs.python-requests.org) | `lm-sort-images`, `lm-sort-images-dynamic.py`, `url-walk` |
+| [requests](https://docs.python-requests.org) | `lm-sort-images`, `lm-sort-images-dynamic.py` |
 | [exiftool](https://exiftool.org) | `rename-to-uuid`, `rename_date.sh`, `rename_to_sha256.sh` |
 | [LM Studio](https://lmstudio.ai) | `lm-sort-images`, `lm-sort-images-dynamic.py` |
