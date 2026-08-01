@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if command -v pass-cli >/dev/null 2>&1; then
+    echo "Proton Pass CLI already installed: $(command -v pass-cli)"
+    pass-cli --version
+    exit 0
+fi
+
+echo "Installing Proton Pass CLI..."
+curl -fsSL https://proton.me/download/pass-cli/install.sh | bash
+
+if ! command -v pass-cli >/dev/null 2>&1; then
+    echo "Install finished. Add Proton Pass CLI to your PATH if needed (see installer output above)." >&2
+    exit 1
+fi
+
+echo "Proton Pass CLI installed: $(command -v pass-cli)"
+pass-cli --version

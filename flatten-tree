@@ -1,0 +1,72 @@
+#!/bin/zsh
+
+# Flatten Directory Tree with Dotted Path Prefix
+# Renames: dir1/dir2/subdir/filename.jpg → dir1.dir2.subdir.filename.jpg
+
+DRY_RUN=${1:-false}   # Pass "dry" as argument for dry run
+
+echo "Starting directory flattening...\n"
+
+if [[ "$DRY_RUN" == "dry" ]]; then
+  echo "🔍 DRY RUN MODE - No files will be moved\n"
+fi
+
+moved=0
+
+# Process all files recursively
+for file in **/*(.); do
+  [[ -f "$file" ]] || continue
+
+  # Get relative path
+  relpath="${file:A}"
+
+  # Get all directory components (excluding the filename)
+  dirs=("${(@f)$(dirname "$relpath" | tr '/' '\n')}")
+  
+  # Build new filename: level1.level2....originalname.ext
+  filename="${file:t}"                    # original filename with extension
+  dirname_part="${dirs[-1]}"              # last directory before filename? Wait, better way:
+
+  # Better: get full path components
+  path_parts=("${(@f)$(echo "${file:h}" | tr '/' '\n')}")
+  
+  # Remove empty parts and join with dots
+  clean_parts=()
+  for p in "${path_parts[@]}"; do
+    [[ -n "$p" && "$p" != "." ]] && clean_parts+=("$p")
+  done
+  
+  prefix="${(j:.:)clean_parts}"
+  
+  if [[ -n "$prefix" ]]; then
+    new_name="${prefix}.${filename}"
+  else
+    new_name="${filename}"   # file was already in root
+  fi
+
+  # Handle potential duplicates
+  counter=1
+  final_name="$new_name"
+  while [[ -e "$final_name" ]]; do
+    base="${final_name:r}"
+    ext="${final_name:e}"
+    final_name="${base}_${counter}.${ext}"
+    ((counter++))
+  done
+
+  echo "→ $file"
+  echo "   → $final_name"
+
+  if [[ "$DRY_RUN" != "dry" ]]; then
+    mv "$file" "./$final_name"
+    ((moved++))
+  fi
+
+  echo
+done
+
+if [[ "$DRY_RUN" == "dry" ]]; then
+  echo "Dry run completed. No files were moved."
+else
+  echo "✅ Flattening complete! $moved file(s) moved and renamed."
+fi

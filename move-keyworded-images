@@ -1,0 +1,454 @@
+#!/usr/bin/env python3
+"""
+Move images whose co-located XMP sidecar carries keywords written by
+lm-sort-images.
+
+lm-sort-images writes one .xmp sidecar per image (same stem, .xmp suffix)
+populated with XMP-dc:Subject keywords and XMP-xmp:CreatorTool set to
+"lm-sort-images <version>". This script walks a directory tree, finds images
+that have such a sidecar with at least one keyword, and moves the image plus
+its related sidecars (.xmp and .lm-sort-images.json) to a destination folder.
+
+By default the relative folder structure under the target is preserved in the
+destination. Use --flat to collapse everything into the destination root.
+
+Examples:
+  move-keyworded-images --dry-run ~/Pictures
+  move-keyworded-images --dest ~/Pictures/_keyworded ~/Pictures
+  move-keyworded-images --dest ~/Pictures/_dogs --match dog ~/Pictures
+  move-keyworded-images --dest /Volumes/Photos/_keyworded --flat ~/Staging
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shutil
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+SCRIPT_VERSION = "1.0.0"
+
+IMAGE_EXTENSIONS: frozenset[str] = frozenset({
+    ".jpg", ".jpeg", ".jpe", ".jfif", ".mpo",
+    ".png", ".webp", ".bmp", ".gif",
+    ".tif", ".tiff", ".heic", ".heif", ".hif", ".avif",
+})
+
+RAW_EXTENSIONS: frozenset[str] = frozenset({
+    ".nef", ".arw", ".dng", ".cr2", ".cr3", ".raf",
+    ".rw2", ".pef", ".orf", ".sr2", ".srf", ".nrw",
+    ".dcr", ".kdc", ".mrw", ".ptx", ".raw", ".3fr",
+    ".fff", ".iiq", ".mef", ".mos", ".erf",
+})
+
+VIDEO_EXTENSIONS: frozenset[str] = frozenset({
+    ".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm",
+    ".wmv", ".flv", ".mts", ".m2ts", ".3gp", ".ogv",
+})
+
+MEDIA_EXTENSIONS = IMAGE_EXTENSIONS | RAW_EXTENSIONS | VIDEO_EXTENSIONS
+
+JSON_SIDECAR_SUFFIX = ".lm-sort-images.json"
+CREATOR_TOOL_PREFIX = "lm-sort-images"
+
+_DC_SUBJECT_RE = re.compile(
+    r"<dc:Subject\b[^>]*>(.*?)</dc:Subject>",
+    re.DOTALL | re.IGNORECASE,
+)
+_RDF_LI_RE = re.compile(
+    r"<rdf:li\b[^>]*>(.*?)</rdf:li>",
+    re.DOTALL | re.IGNORECASE,
+)
+_CREATOR_TOOL_ATTR_RE = re.compile(
+    r'xmp:CreatorTool\s*=\s*"([^"]*)"',
+    re.IGNORECASE,
+)
+_CREATOR_TOOL_ELEM_RE = re.compile(
+    r"<xmp:CreatorTool\b[^>]*>(.*?)</xmp:CreatorTool>",
+    re.DOTALL | re.IGNORECASE,
+)
+_XML_ENTITY_RE = re.compile(r"&(?:amp|lt|gt|quot|apos);|#\d+;|#x[0-9a-fA-F]+;")
+
+
+@dataclass
+class SidecarInfo:
+    has_keywords: bool
+    keywords: list[str]
+    creator_tool: str | None
+    is_lm_sort: bool
+
+
+@dataclass
+class Stats:
+    scanned: int = 0
+    moved: int = 0
+    skipped_no_sidecar: int = 0
+    skipped_no_keywords: int = 0
+    skipped_filtered: int = 0
+    errors: int = 0
+    moved_files: int = 0
+
+
+@dataclass
+class Plan:
+    image: Path
+    sidecar: Path
+    info: SidecarInfo
+    companions: list[Path] = field(default_factory=list)
+
+
+def _decode_entities(text: str) -> str:
+    replacements = {
+        "&amp;": "&",
+        "&lt;": "<",
+        "&gt;": ">",
+        "&quot;": '"',
+        "&apos;": "'",
+    }
+
+    def replace(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if token in replacements:
+            return replacements[token]
+        if token.startswith("&#x"):
+            try:
+                return chr(int(token[3:-1], 16))
+            except ValueError:
+                return token
+        if token.startswith("&#"):
+            try:
+                return chr(int(token[2:-1]))
+            except ValueError:
+                return token
+        return token
+
+    return _XML_ENTITY_RE.sub(replace, text)
+
+
+def parse_xmp_sidecar(path: Path) -> SidecarInfo | None:
+    """Return keyword/creator info from an XMP sidecar, or None on read error."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError as exc:
+        print(f"Warning: could not read sidecar {path}: {exc}", file=sys.stderr)
+        return None
+
+    keywords: list[str] = []
+    subject_match = _DC_SUBJECT_RE.search(text)
+    if subject_match:
+        for li_match in _RDF_LI_RE.finditer(subject_match.group(1)):
+            value = _decode_entities(li_match.group(1)).strip()
+            if value:
+                keywords.append(value)
+
+    creator: str | None = None
+    attr_match = _CREATOR_TOOL_ATTR_RE.search(text)
+    if attr_match:
+        creator = _decode_entities(attr_match.group(1)).strip()
+    if not creator:
+        elem_match = _CREATOR_TOOL_ELEM_RE.search(text)
+        if elem_match:
+            creator = _decode_entities(elem_match.group(1)).strip()
+
+    is_lm_sort = bool(creator and creator.lower().startswith(CREATOR_TOOL_PREFIX))
+    return SidecarInfo(
+        has_keywords=bool(keywords),
+        keywords=keywords,
+        creator_tool=creator,
+        is_lm_sort=is_lm_sort,
+    )
+
+
+def sidecar_for_image(path: Path) -> Path:
+    return path.with_suffix(".xmp")
+
+
+def json_sidecar_for_image(path: Path) -> Path:
+    return path.with_suffix(JSON_SIDECAR_SUFFIX)
+
+
+def companion_sidecars(image: Path) -> list[Path]:
+    companions: list[Path] = []
+    for candidate in (sidecar_for_image(image), json_sidecar_for_image(image)):
+        if candidate.is_file():
+            companions.append(candidate)
+    return companions
+
+
+def iter_media(target: Path, recursive: bool, *, skip_dirs: tuple[Path, ...] = ()) -> list[Path]:
+    found: list[Path] = []
+    skip_resolved = {p.resolve() for p in skip_dirs}
+    if recursive:
+        for current_dir, dirnames, filenames in os.walk(target):
+            current_path = Path(current_dir)
+            # Prune skip dirs in-place so os.walk does not descend into them.
+            dirnames[:] = [
+                d for d in dirnames
+                if (current_path / d).resolve() not in skip_resolved
+            ]
+            for filename in filenames:
+                path = current_path / filename
+                if path.is_file() and path.suffix.lower() in MEDIA_EXTENSIONS:
+                    found.append(path)
+    else:
+        for path in target.iterdir():
+            if path.is_file() and path.suffix.lower() in MEDIA_EXTENSIONS:
+                found.append(path)
+    return sorted(found)
+
+
+def keyword_matches(keywords: list[str], filters: list[str]) -> bool:
+    if not filters:
+        return True
+    lowered = [kw.casefold() for kw in keywords]
+    for needle in filters:
+        n = needle.casefold()
+        if any(n == kw or n in kw for kw in lowered):
+            return True
+    return False
+
+
+def unique_destination(directory: Path, source: Path) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    destination = directory / source.name
+    counter = 1
+    while destination.exists():
+        destination = directory / f"{source.stem}.{counter}{source.suffix}"
+        counter += 1
+    return destination
+
+
+def move_file(source: Path, destination: Path, *, copy: bool) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if copy:
+        shutil.copy2(str(source), str(destination))
+    else:
+        shutil.move(str(source), str(destination))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Move images whose co-located XMP sidecar has keywords written by "
+            "lm-sort-images."
+        ),
+    )
+    parser.add_argument("target", type=Path, help="Directory to scan for images")
+    parser.add_argument(
+        "--dest",
+        type=Path,
+        default=Path("./_keyworded"),
+        help="Destination directory for moved images (default: ./_keyworded)",
+    )
+    parser.add_argument(
+        "-r", "--recursive",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Scan subdirectories (default: true)",
+    )
+    parser.add_argument(
+        "-n", "--dry-run",
+        action="store_true",
+        help="Show what would be moved without moving anything",
+    )
+    parser.add_argument(
+        "-v", "--verbose",
+        action="store_true",
+        help="Print skipped files as well as moved ones",
+    )
+    parser.add_argument(
+        "--copy",
+        action="store_true",
+        help="Copy files instead of moving them (leaves originals in place)",
+    )
+    parser.add_argument(
+        "--flat",
+        action="store_true",
+        help="Flatten folder structure: place everything in the destination root",
+    )
+    parser.add_argument(
+        "--match",
+        action="append",
+        metavar="KEYWORD",
+        default=[],
+        help=(
+            "Only move images whose sidecar has a keyword matching this string "
+            "(case-insensitive exact or substring). Repeatable; an image matches "
+            "if any keyword matches any of the given filters."
+        ),
+    )
+    parser.add_argument(
+        "--any-keywords",
+        action="store_true",
+        help=(
+            "Move images with any XMP-dc:Subject keywords, even if the sidecar "
+            "was not written by lm-sort-images (default: require lm-sort-images "
+            "creator tool)."
+        ),
+    )
+    return parser
+
+
+def plan_moves(
+    media: list[Path],
+    *,
+    require_lm_sort: bool,
+    filters: list[str],
+) -> tuple[list[Plan], Stats]:
+    plans: list[Plan] = []
+    stats = Stats()
+    stats.scanned = len(media)
+
+    for image in media:
+        sidecar = sidecar_for_image(image)
+        if not sidecar.is_file():
+            stats.skipped_no_sidecar += 1
+            continue
+
+        info = parse_xmp_sidecar(sidecar)
+        if info is None:
+            stats.errors += 1
+            continue
+
+        if require_lm_sort and not info.is_lm_sort:
+            stats.skipped_no_keywords += 1
+            continue
+
+        if not info.has_keywords:
+            stats.skipped_no_keywords += 1
+            continue
+
+        if not keyword_matches(info.keywords, filters):
+            stats.skipped_filtered += 1
+            continue
+
+        plans.append(Plan(
+            image=image,
+            sidecar=sidecar,
+            info=info,
+            companions=companion_sidecars(image),
+        ))
+
+    return plans, stats
+
+
+def destination_for(image: Path, target: Path, dest_root: Path, *, flat: bool) -> Path:
+    if flat:
+        return dest_root
+    rel = image.parent.relative_to(target)
+    return dest_root / rel
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    target = args.target.resolve()
+    if not target.is_dir():
+        print(f"ERROR: not a directory: {target}", file=sys.stderr)
+        return 2
+
+    dest_root = args.dest.expanduser().resolve()
+
+    # Never scan the destination directory: it sits inside the target by default
+    # and already-moved files still carry keyword sidecars, so re-scanning it
+    # would move them again (nested _keyworded/_keyworded/...).
+    skip_dirs: tuple[Path, ...] = ()
+    if args.recursive:
+        try:
+            dest_rel = dest_root.relative_to(target)
+        except ValueError:
+            dest_rel = None
+        if dest_rel is not None and dest_root != target:
+            skip_dirs = (dest_root,)
+            if dest_rel.parts and len(dest_rel.parts) == 1 and dest_root.exists():
+                print(
+                    f"Note: destination {dest_root} is inside the scan target; "
+                    f"it will be skipped during scanning.",
+                    file=sys.stderr,
+                )
+
+    media = iter_media(target, args.recursive, skip_dirs=skip_dirs)
+    plans, stats = plan_moves(
+        media,
+        require_lm_sort=not args.any_keywords,
+        filters=args.match,
+    )
+
+    scope = "recursively" if args.recursive else "top-level only"
+    print(f"move-keyworded-images {SCRIPT_VERSION}")
+    print(f"Scanning {target} ({scope}); found {stats.scanned} media file(s).")
+    print(f"Destination: {dest_root}")
+    if args.dry_run:
+        print("Mode:   dry-run (nothing will be moved)")
+    elif args.copy:
+        print("Mode:   copy (originals are kept)")
+    else:
+        print("Mode:   move")
+    if args.match:
+        print(f"Filter:  keywords matching {', '.join(args.match)!r}")
+    if args.any_keywords:
+        print("Source:  any XMP-dc:Subject keywords")
+    else:
+        print("Source:  lm-sort-images sidecars with keywords")
+    print()
+
+    action = "would move" if args.dry_run else ("copy" if args.copy else "move")
+    verbose = args.verbose or args.dry_run
+
+    for plan in plans:
+        dest_dir = destination_for(plan.image, target, dest_root, flat=args.flat)
+        files = [plan.image, *plan.companions]
+        first = True
+        moved_count = 0
+        had_error = False
+        for source in files:
+            target_path = unique_destination(dest_dir, source)
+            label = source.name
+            prefix = action if first else "  + " + action
+            print(f"{prefix:10} {source} -> {target_path}")
+            if not args.dry_run:
+                try:
+                    move_file(source, target_path, copy=args.copy)
+                    moved_count += 1
+                except OSError as exc:
+                    had_error = True
+                    print(f"ERROR      {source}: {exc}", file=sys.stderr)
+            else:
+                moved_count += 1
+            first = False
+        if had_error:
+            stats.errors += 1
+        else:
+            stats.moved += 1
+            stats.moved_files += moved_count
+
+    if verbose:
+        for image in media:
+            sidecar = sidecar_for_image(image)
+            if not sidecar.is_file():
+                print(f"skip       {image} (no .xmp sidecar)")
+                continue
+            info = parse_xmp_sidecar(sidecar)
+            if info is None:
+                continue
+            if (not args.any_keywords and not info.is_lm_sort) or not info.has_keywords:
+                print(f"skip       {image} (no lm-sort-images keywords)")
+                continue
+            if not keyword_matches(info.keywords, args.match):
+                print(f"skip       {image} (keywords: {', '.join(info.keywords)})")
+
+    print()
+    print(
+        f"Done: scanned {stats.scanned}, {action} {stats.moved} image(s) "
+        f"({stats.moved_files} file(s)), "
+        f"skipped {stats.skipped_no_sidecar} no-sidecar, "
+        f"{stats.skipped_no_keywords} no-keywords, "
+        f"{stats.skipped_filtered} filtered, errors {stats.errors}"
+    )
+    return 1 if stats.errors else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

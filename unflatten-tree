@@ -1,0 +1,72 @@
+#!/bin/zsh
+
+# Reverse flatten - restore directory structure from dotted filenames
+# Turns: Author.Book.Title.epub → Author/Book/Title.epub
+
+EXTENSION="${1:-epub}"
+RESTORE_DIR="${2:-./restored_library}"
+
+echo "🔄 Restoring directory structure from flattened .${EXTENSION} files...\n"
+
+mkdir -p "$RESTORE_DIR"
+
+restored=0
+skipped=0
+
+for file in **/*."${EXTENSION}"(.); do
+  [[ -f "$file" ]] || continue
+
+  filename="${file:t}"                    # e.g. Author.Series.Book.Title.epub
+  basename="${filename:r}"                # remove extension → Author.Series.Book.Title
+  ext="${filename:e}"                     # epub
+
+  # Split by dots
+  parts=("${(@s:.:)basename}")
+
+  if (( $#parts < 2 )); then
+    echo "⚠️  Skipping (not enough dots): $filename"
+    ((skipped++))
+    continue
+  fi
+
+  # Last part = original filename (without extension)
+  original_name="${parts[-1]}"
+  # All previous parts = directory levels
+  dir_levels=("${parts[1,-2]}")
+
+  # Build target directory path
+  target_dir="$RESTORE_DIR"
+  for level in "${dir_levels[@]}"; do
+    target_dir+="/$level"
+  done
+
+  # Final target path
+  target_path="$target_dir/$original_name.$ext"
+
+  # Create directories
+  mkdir -p "$target_dir"
+
+  echo "📁 $filename"
+  echo "   → $target_path"
+
+  # Move the file (with safety check)
+  if [[ -e "$target_path" ]]; then
+    echo "   ⚠️  Conflict! Renaming to avoid overwrite."
+    counter=1
+    while [[ -e "$target_path" ]]; do
+      target_path="${target_dir}/${original_name}_${counter}.${ext}"
+      ((counter++))
+    done
+  fi
+
+  mv "$file" "$target_path"
+  ((restored++))
+
+  echo
+done
+
+echo "=================================================="
+echo "✅ Restore completed!"
+echo "   Restored:   $restored files"
+echo "   Skipped:    $skipped files"
+echo "   Location:   $RESTORE_DIR/"

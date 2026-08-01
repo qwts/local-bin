@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""
+Query a local Ollama vision-language model (e.g. qwen3-vl:4b) via its
+OpenAI-compatible /v1/chat/completions endpoint.
+
+No external dependencies -- uses only the Python standard library, so it runs
+on the system python3 without a venv.
+
+Usage:
+  ollama-vl IMG_PATH "Describe this image."
+  ollama-vl IMG1.jpg IMG2.png "Compare these two images."
+  echo "What is in this image?" | ollama-vl IMG_PATH
+  ollama-vl --model qwen3-vl:4b --max-tokens 512 IMG_PATH "What color is the car?"
+  ollama-vl --system "You are a UI tester." IMG.png "List all buttons visible."
+  ollama-vl --raw IMG.png            # prompt read from stdin
+
+Options:
+  --model NAME       Ollama model tag (default: qwen3-vl:4b)
+  --url URL          Ollama OpenAI-compat base URL (default: http://localhost:11434/v1)
+  --system TEXT      System prompt
+  --max-tokens N     max_tokens (default: 1024)
+  --temperature F    sampling temperature (default: 0.7)
+  --context N        num_ctx (Ollama option; default: 8192)
+  --json             request JSON output (sets format=json)
+  --stream           stream tokens to stdout as they arrive
+  --raw              treat prompt as raw text, do not wrap with image placeholder
+  -h, --help         show this help
+
+The first positional argument(s) ending in a known image extension are treated
+as images; the remaining positional argument is the prompt. If no prompt is
+given on the command line, it is read from stdin.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import sys
+import urllib.request
+import urllib.error
+from pathlib import Path
+
+DEFAULT_MODEL = "qwen3-vl:4b"
+DEFAULT_BASE_URL = "http://localhost:11434/v1"
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
+
+
+def build_image_data_url(path: Path) -> str:
+    data = path.read_bytes()
+    b64 = base64.b64encode(data).decode("ascii")
+    ext = path.suffix.lower().lstrip(".")
+    mime = {"jpg": "jpeg", "tif": "tiff"}.get(ext, ext) or "jpeg"
+    return f"data:image/{mime};base64,{b64}"
+
+
+def do_request(url: str, payload: dict, stream: bool) -> int:
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        resp = urllib.request.urlopen(req, timeout=None if stream else 600)
+    except urllib.error.HTTPError as e:
+        sys.stderr.write(f"HTTP {e.code} from {url}:\n")
+        sys.stderr.write(e.read().decode("utf-8", "replace") + "\n")
+        return 1
+    except urllib.error.URLError as e:
+        sys.stderr.write(f"Could not reach Ollama at {url}: {e.reason}\n")
+        sys.stderr.write("Is `ollama serve` running and the model pulled?\n")
+        return 1
+
+    if not stream:
+        out = resp.read().decode("utf-8", "replace")
+        try:
+            doc = json.loads(out)
+            print(doc["choices"][0]["message"]["content"])
+        except (json.JSONDecodeError, KeyError, IndexError):
+            sys.stderr.write("Unexpected response:\n" + out + "\n")
+            return 1
+        return 0
+
+    # SSE streaming: lines prefixed with "data: " ; final "data: [DONE]"
+    for raw in resp:
+        line = raw.decode("utf-8", "replace").strip()
+        if not line or not line.startswith("data:"):
+            continue
+        chunk = line[len("data:"):].strip()
+        if chunk == "[DONE]":
+            break
+        try:
+            doc = json.loads(chunk)
+        except json.JSONDecodeError:
+            continue
+        try:
+            delta = doc["choices"][0]["delta"].get("content")
+        except (KeyError, IndexError):
+            delta = None
+        if delta:
+            sys.stdout.write(delta)
+            sys.stdout.flush()
+    sys.stdout.write("\n")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    p = argparse.ArgumentParser(
+        prog="ollama-vl",
+        description="Query a local Ollama vision model via /v1/chat/completions.",
+        add_help=True,
+    )
+    p.add_argument("--model", default=DEFAULT_MODEL)
+    p.add_argument("--url", default=DEFAULT_BASE_URL)
+    p.add_argument("--system", default=None)
+    p.add_argument("--max-tokens", type=int, default=1024)
+    p.add_argument("--temperature", type=float, default=0.7)
+    p.add_argument("--context", type=int, default=8192, help="num_ctx")
+    p.add_argument("--json", action="store_true", help="request JSON output")
+    p.add_argument("--stream", action="store_true")
+    p.add_argument("--raw", action="store_true", help="do not auto-attach images")
+    p.add_argument("args", nargs=argparse.REMAINDER, help="image(s) and prompt")
+    ns = p.parse_args(argv)
+
+    images: list[Path] = []
+    prompt_parts: list[str] = []
+    for a in ns.args:
+        if a.startswith("-"):
+            continue
+        candidate = Path(a).expanduser()
+        if (not ns.raw) and candidate.suffix.lower() in IMAGE_EXTS and candidate.exists():
+            images.append(candidate)
+        else:
+            prompt_parts.append(a)
+
+    prompt = " ".join(prompt_parts).strip()
+    if not prompt and not sys.stdin.isatty():
+        prompt = sys.stdin.read().strip()
+    if not prompt:
+        sys.stderr.write("No prompt provided. See --help.\n")
+        return 2
+    if not ns.raw and not images:
+        sys.stderr.write("No image paths given (and --raw not set). See --help.\n")
+        return 2
+
+    content: list[dict] = [{"type": "text", "text": prompt}]
+    for img in images:
+        content.append({"type": "image_url", "image_url": {"url": build_image_data_url(img)}})
+
+    messages = []
+    if ns.system:
+        messages.append({"role": "system", "content": ns.system})
+    messages.append({"role": "user", "content": content})
+
+    payload: dict = {
+        "model": ns.model,
+        "messages": messages,
+        "temperature": ns.temperature,
+        "max_tokens": ns.max_tokens,
+        "stream": ns.stream,
+        "options": {"num_ctx": ns.context},
+    }
+    if ns.json:
+        payload["format"] = "json"
+
+    endpoint = ns.url.rstrip("/") + "/chat/completions"
+    return do_request(endpoint, payload, ns.stream)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

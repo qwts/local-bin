@@ -1,0 +1,614 @@
+#!/Users/chris/.bin/.lm-sort-images-venv/bin/python3
+"""
+Filter likely junk images (blank placeholders, tracking pixels, tiny thumbnails,
+corrupt files) out of a directory tree by relocating them into a review folder.
+
+Scoring is a weighted sum of heuristic signals; a file is flagged when its score
+reaches --junk-score (default 5):
+
+  structural (can trigger junk on their own):
+    narrow        width  < --min-width
+    short         height < --min-height
+    low-mp        megapixels < --min-megapixels
+    small-file    file size < --min-file-size
+    wide-aspect   aspect > --max-aspect
+    tall-aspect   aspect < --min-aspect
+    low-entropy   Shannon entropy < --min-entropy
+
+  confirmatory (only count when a structural signal is already present, to
+  avoid flagging legitimate flat / efficiently-compressed art):
+    mostly-flat   mean channel stddev < --max-flat-stddev
+    low-bpp       bytes-per-pixel < --min-bytes-per-pixel
+
+  always junk:
+    decode-failed / invalid-dimensions   -> score 100
+
+  video-still (on by default; disable with --no-video-stills):
+    TV / iTunes frame grabs: standard broadcast aspect (16:9, 4:3, …) plus
+    either low megapixels (<= --max-video-still-mp) or a standard video
+    short-side (360, 720, 1080, 2160, …). Catches iTunes stills without
+    flagging full-res 16:9 phone photos (e.g. 4032x2268).
+
+Pass --aggressive to count the confirmatory signals independently (matches the
+original ChatGPT behavior; higher false-positive rate).
+
+Performance: true dimensions come from the header; entropy and flatness are
+computed on a 256px downscale (PIL thumbnail() uses JPEG draft loading, so big
+JPEGs are not fully decoded). Use --workers N to scan in parallel.
+
+Safety: run with --dry-run first, or use --mode copy to keep originals.
+Co-located .xmp (and .lm-sort-images.json) sidecars move/copy with the image.
+
+Dependencies (Pillow, optional pillow_heif, optional rawpy for DNG/NEF/ARW and
+other RAWs) are provided by the lm-sort-images venv referenced in the shebang;
+change it if you use a different interpreter. TIFF stays on the Pillow path.
+
+Typical use:
+  cd /path/to/images
+  junk-filter-images --dry-run              # top-level files only
+  junk-filter-images -r --dry-run           # include subdirectories
+  junk-filter-images -r --workers 4
+  junk-filter-images --mode copy --junk-dir _junk_review
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import os
+import shutil
+import sys
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from pathlib import Path
+from typing import Iterable
+
+from PIL import Image, ImageStat, UnidentifiedImageError
+
+
+# RAW camera formats handled via LibRaw (rawpy). DNG/NEF/ARW and others.
+RAW_EXTS = {
+    ".dng", ".nef", ".arw", ".cr2", ".cr3", ".raf", ".rw2",
+    ".orf", ".pef", ".srw", ".mrw", ".3fr",
+}
+IMAGE_EXTS = {
+    ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tif", ".tiff",
+}
+IMAGE_EXTS |= RAW_EXTS
+
+# Optional HEIC/HEIF support (common on macOS / iPhone dumps).
+try:
+    from pillow_heif import register_heif_opener  # type: ignore
+
+    register_heif_opener()
+    IMAGE_EXTS |= {".heic", ".heif"}
+except Exception:
+    pass
+
+# Optional RAW support via LibRaw. numpy comes with rawpy.
+try:
+    import rawpy  # type: ignore
+    import numpy as np  # type: ignore
+except Exception:
+    rawpy = None
+    np = None
+
+
+ANALYSIS_SIZE = 256  # longest side of the downscale used for entropy/flatness
+
+WEIGHTS = {
+    "narrow": 3,
+    "short": 3,
+    "low-mp": 3,
+    "small-file": 2,
+    "wide-aspect": 2,
+    "tall-aspect": 2,
+    "low-entropy": 2,
+    "mostly-flat": 2,
+    "low-bpp": 1,
+    "video-still": 5,
+}
+# Confirmatory signals only fire when one of these is already present.
+STRUCTURAL = {"narrow", "short", "low-mp", "small-file"}
+
+# Broadcast / streaming frame aspect ratios (long/short side).
+VIDEO_ASPECT_TARGETS = (
+    (16 / 9, 0.025),
+    (4 / 3, 0.025),
+    (64 / 27, 0.04),  # ~21:9 ultrawide
+)
+# Common encoded video short-side heights (landscape height or portrait width).
+STANDARD_VIDEO_SIDES = (
+    240, 360, 480, 540, 576, 720, 1080, 1440, 2160,
+)
+
+
+def _signal_name(reason: str) -> str:
+    return reason.split(":", 1)[0]
+
+
+def image_entropy(gray: Image.Image) -> float:
+    hist = gray.histogram()
+    total = sum(hist)
+    if total == 0:
+        return 0.0
+    entropy = 0.0
+    for count in hist:
+        if count:
+            p = count / total
+            entropy -= p * math.log2(p)
+    return entropy
+
+
+def avg_channel_stddev(rgb: Image.Image) -> float:
+    stat = ImageStat.Stat(rgb)
+    return sum(stat.stddev) / len(stat.stddev)
+
+
+def _matches_video_aspect(width: int, height: int, tolerance: float) -> bool:
+    long_side = max(width, height)
+    short_side = min(width, height)
+    aspect = long_side / short_side
+    return any(abs(aspect - target) <= tolerance for target, _ in VIDEO_ASPECT_TARGETS)
+
+
+def _near_standard_video_side(side: int, tolerance: int = 2) -> bool:
+    return any(abs(side - std) <= tolerance for std in STANDARD_VIDEO_SIDES)
+
+
+def is_video_still_like(
+    width: int,
+    height: int,
+    *,
+    max_megapixels: float,
+    aspect_tolerance: float,
+) -> bool:
+    """Detect TV/iTunes-style frame grabs by aspect + resolution profile."""
+    if not _matches_video_aspect(width, height, aspect_tolerance):
+        return False
+
+    megapixels = (width * height) / 1_000_000
+    if megapixels <= max_megapixels:
+        return True
+
+    short_side = min(width, height)
+    long_side = max(width, height)
+    return (
+        _near_standard_video_side(short_side)
+        or _near_standard_video_side(long_side)
+    )
+
+
+def _score_from_dims(
+    width: int,
+    height: int,
+    file_size: int,
+    analysis_img: Image.Image,
+    args: argparse.Namespace,
+) -> tuple[int, list[str]]:
+    """Shared scoring given true dimensions and a small analysis image."""
+    reasons: list[str] = []
+    score = 0
+
+    pixels = width * height
+    megapixels = pixels / 1_000_000
+    aspect = width / height
+
+    if width < args.min_width:
+        score += WEIGHTS["narrow"]
+        reasons.append(f"narrow:{width}px")
+    if height < args.min_height:
+        score += WEIGHTS["short"]
+        reasons.append(f"short:{height}px")
+    if megapixels < args.min_megapixels:
+        score += WEIGHTS["low-mp"]
+        reasons.append(f"low-mp:{megapixels:.3f}")
+    if aspect > args.max_aspect:
+        score += WEIGHTS["wide-aspect"]
+        reasons.append(f"wide-aspect:{aspect:.2f}")
+    if aspect < args.min_aspect:
+        score += WEIGHTS["tall-aspect"]
+        reasons.append(f"tall-aspect:{aspect:.2f}")
+
+    if not args.no_video_stills and is_video_still_like(
+        width,
+        height,
+        max_megapixels=args.max_video_still_mp,
+        aspect_tolerance=args.video_aspect_tolerance,
+    ):
+        score += WEIGHTS["video-still"]
+        reasons.append(f"video-still:{width}x{height}")
+
+    gray = analysis_img.convert("L")
+    rgb = analysis_img.convert("RGB")
+    entropy = image_entropy(gray)
+    stddev = avg_channel_stddev(rgb)
+
+    if entropy < args.min_entropy:
+        score += WEIGHTS["low-entropy"]
+        reasons.append(f"low-entropy:{entropy:.2f}")
+
+    has_structural = any(_signal_name(r) in STRUCTURAL for r in reasons)
+
+    if stddev < args.max_flat_stddev and (args.aggressive or has_structural):
+        score += WEIGHTS["mostly-flat"]
+        reasons.append(f"mostly-flat:{stddev:.1f}")
+
+    bytes_per_pixel = file_size / pixels
+    if bytes_per_pixel < args.min_bytes_per_pixel and (
+        args.aggressive or has_structural
+    ):
+        score += WEIGHTS["low-bpp"]
+        reasons.append(f"low-bpp:{bytes_per_pixel:.3f}")
+
+    return score, reasons
+
+
+def _analyze_raw(
+    path: Path, file_size: int, args: argparse.Namespace
+) -> tuple[int, list[str]]:
+    """RAW path: dimensions via rawpy.sizes, analysis via half-size demosaic."""
+    assert rawpy is not None and np is not None
+    with rawpy.imread(str(path)) as raw:
+        width = raw.sizes.width
+        height = raw.sizes.height
+        if width <= 0 or height <= 0:
+            return 100, ["invalid-dimensions"]
+        # half_size=True gives a quarter-resolution demosaic (half each side),
+        # output_bps=8 keeps it small. We downscale further before scoring.
+        arr = raw.postprocess(half_size=True, output_bps=8)
+
+    if arr.ndim != 3 or arr.shape[2] < 3:
+        return 100, ["decode-failed:RawpyShape"]
+    img = Image.fromarray(np.ascontiguousarray(arr[:, :, :3]), mode="RGB")
+    img.thumbnail((ANALYSIS_SIZE, ANALYSIS_SIZE))
+    return _score_from_dims(width, height, file_size, img, args)
+
+
+def analyze(path: Path, args: argparse.Namespace) -> tuple[int, list[str]]:
+    """Return (score, reasons) for a single image file."""
+    reasons: list[str] = []
+    score = 0
+
+    try:
+        file_size = path.stat().st_size
+    except OSError as exc:
+        return 100, [f"stat-failed:{type(exc).__name__}"]
+
+    if file_size < args.min_file_size:
+        score += WEIGHTS["small-file"]
+        reasons.append(f"small-file:{file_size}B")
+
+    is_raw = path.suffix.lower() in RAW_EXTS
+
+    try:
+        if is_raw and rawpy is not None and not args.no_raw:
+            sub_score, sub_reasons = _analyze_raw(path, file_size, args)
+            # Preserve the small-file signal collected above.
+            return score + sub_score, reasons + sub_reasons
+
+        with Image.open(path) as img:
+            width, height = img.size  # available from the header before load
+            if width <= 0 or height <= 0:
+                return 100, ["invalid-dimensions"]
+
+            # Downscale in place for analysis. thumbnail() calls draft() for
+            # JPEG so multi-megapixel JPEGs decode straight to a small size;
+            # for other formats it loads then resizes.
+            img.thumbnail((ANALYSIS_SIZE, ANALYSIS_SIZE))
+            sub_score, sub_reasons = _score_from_dims(
+                width, height, file_size, img, args
+            )
+            return score + sub_score, reasons + sub_reasons
+
+    except (UnidentifiedImageError, OSError, ValueError) as exc:
+        return 100, [f"decode-failed:{type(exc).__name__}"]
+    except Exception as exc:
+        # rawpy raises its own error types; treat as decode failure too.
+        return 100, [f"decode-failed:{type(exc).__name__}"]
+
+
+def iter_images(
+    root: Path, junk_dir: Path, *, recursive: bool
+) -> Iterable[Path]:
+    junk_dir = junk_dir.resolve()
+
+    if recursive:
+        for dirpath, dirnames, filenames in os.walk(root):
+            current = Path(dirpath).resolve()
+            if current == junk_dir or junk_dir in current.parents:
+                dirnames.clear()
+                continue
+            dirnames[:] = [
+                d for d in dirnames
+                if (current / d).resolve() != junk_dir
+            ]
+            for name in filenames:
+                path = current / name
+                if path.suffix.lower() not in IMAGE_EXTS:
+                    continue
+                yield path
+        return
+
+    for path in root.iterdir():
+        if not path.is_file():
+            continue
+        if path.parent.resolve() == junk_dir:
+            continue
+        if path.suffix.lower() not in IMAGE_EXTS:
+            continue
+        yield path
+
+
+def sidecars_for_image(path: Path) -> list[Path]:
+    """Co-located sidecars that should follow the image (not be left orphaned)."""
+    sidecars: list[Path] = []
+    for candidate in (
+        path.with_suffix(".xmp"),
+        path.with_suffix(".lm-sort-images.json"),
+    ):
+        if candidate.is_file():
+            sidecars.append(candidate)
+    return sidecars
+
+
+def sidecar_destination(sidecar: Path, source: Path, dest: Path) -> Path:
+    if sidecar == source.with_suffix(".xmp"):
+        return dest.with_suffix(".xmp")
+    if sidecar == source.with_suffix(".lm-sort-images.json"):
+        return dest.with_suffix(".lm-sort-images.json")
+    return dest.parent / sidecar.name
+
+
+def relocate_sidecars(
+    source: Path,
+    dest: Path,
+    *,
+    mode: str,
+    dry_run: bool,
+    quiet: bool,
+) -> None:
+    for sidecar in sidecars_for_image(source):
+        target = sidecar_destination(sidecar, source, dest)
+        if not quiet:
+            verb = "COPY" if mode == "copy" else "MOVE"
+            print(f"  sidecar {verb}: {sidecar} -> {target}")
+        if dry_run:
+            continue
+        try:
+            if target.exists():
+                target.unlink()
+            if mode == "copy":
+                shutil.copy2(str(sidecar), str(target))
+            else:
+                shutil.move(str(sidecar), str(target))
+        except OSError as exc:
+            print(
+                f"Warning: could not relocate sidecar {sidecar} -> {target}: {exc}",
+                file=sys.stderr,
+            )
+
+
+def collect_image_paths(
+    root: Path, junk_dir: Path, *, recursive: bool
+) -> tuple[list[Path], bool]:
+    """Build the file list; return (paths, interrupted)."""
+    try:
+        return list(iter_images(root, junk_dir, recursive=recursive)), False
+    except KeyboardInterrupt:
+        print("\nInterrupted during file discovery.", file=sys.stderr)
+        return [], True
+
+
+def print_summary(
+    *,
+    scanned: int,
+    flagged: int,
+    kept: int,
+    junk_dir: Path,
+    dry_run: bool,
+    interrupted: bool,
+) -> None:
+    print()
+    if interrupted:
+        print("Interrupted — partial results below.", file=sys.stderr)
+    if dry_run:
+        print("DRY RUN — no files were moved.")
+    print(f"scanned={scanned}")
+    print(f"flagged={flagged}")
+    print(f"kept={kept}")
+    print(f"junk_dir={junk_dir}")
+
+
+def scan_images(
+    paths: list[Path],
+    args: argparse.Namespace,
+) -> tuple[int, int, list[tuple[Path, int, list[str]]], bool]:
+    """Scan paths; return (scanned, kept, flagged_list, interrupted)."""
+    total = len(paths)
+    scanned = 0
+    kept = 0
+    flagged: list[tuple[Path, int, list[str]]] = []
+    interrupted = False
+
+    def record(p: Path, s: int, rs: list[str]) -> None:
+        nonlocal scanned, kept
+        scanned += 1
+        if not args.quiet and scanned % 500 == 0:
+            print(f"  ...scanned {scanned}/{total}", file=sys.stderr)
+        if s >= args.junk_score:
+            flagged.append((p, s, rs))
+        else:
+            kept += 1
+
+    try:
+        if args.workers and args.workers > 1:
+            executor = ProcessPoolExecutor(max_workers=args.workers)
+            futures = {executor.submit(analyze, p, args): p for p in paths}
+            try:
+                for fut in as_completed(futures):
+                    p = futures[fut]
+                    try:
+                        s, rs = fut.result()
+                    except Exception as exc:  # defensive: keep scanning
+                        s, rs = 100, [f"scan-error:{type(exc).__name__}"]
+                    record(p, s, rs)
+            except KeyboardInterrupt:
+                interrupted = True
+                print("\nInterrupted during scan.", file=sys.stderr)
+                for fut in futures:
+                    fut.cancel()
+                executor.shutdown(wait=False, cancel_futures=True)
+            else:
+                executor.shutdown(wait=True)
+        else:
+            for p in paths:
+                s, rs = analyze(p, args)
+                record(p, s, rs)
+    except KeyboardInterrupt:
+        interrupted = True
+        print("\nInterrupted during scan.", file=sys.stderr)
+
+    return scanned, kept, flagged, interrupted
+
+
+def relocate_flagged(
+    flagged: list[tuple[Path, int, list[str]]],
+    junk_dir: Path,
+    args: argparse.Namespace,
+) -> tuple[int, bool]:
+    """Move/copy flagged files; return (count, interrupted)."""
+    moved = 0
+    interrupted = False
+
+    try:
+        for p, s, rs in flagged:
+            dest = unique_destination(junk_dir, p)
+            if not args.quiet:
+                print(f"JUNK score={s} {p} -> {dest}")
+                print(f"  reasons: {', '.join(rs)}")
+            if not args.dry_run:
+                if args.mode == "copy":
+                    shutil.copy2(str(p), str(dest))
+                else:
+                    shutil.move(str(p), str(dest))
+            relocate_sidecars(
+                p, dest, mode=args.mode, dry_run=args.dry_run, quiet=args.quiet
+            )
+            moved += 1
+    except KeyboardInterrupt:
+        interrupted = True
+        print("\nInterrupted during relocate.", file=sys.stderr)
+
+    return moved, interrupted
+
+
+def unique_destination(dest_dir: Path, src: Path) -> Path:
+    candidate = dest_dir / src.name
+    if not candidate.exists():
+        return candidate
+    stem, suffix = src.stem, src.suffix
+    for i in range(1, 10_000):
+        candidate = dest_dir / f"{stem}.{i}{suffix}"
+        if not candidate.exists():
+            return candidate
+    raise RuntimeError(f"Could not create unique destination for {src}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("root", type=Path, help="Directory tree to scan.")
+    parser.add_argument("-r", "--recursive", action="store_true",
+                        help="Scan subdirectories recursively.")
+    parser.add_argument("--junk-dir", default="_junk_review",
+                        help="Subfolder inside root for flagged files.")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Report only; do not move/copy anything.")
+    parser.add_argument("--mode", choices=("move", "copy"), default="move",
+                        help="How to relocate flagged files (default: move).")
+    parser.add_argument("--workers", type=int, default=1,
+                        help="Parallel scan workers (1 = sequential).")
+    parser.add_argument("--aggressive", action="store_true",
+                        help="Count flat/low-bpp without a structural signal.")
+    parser.add_argument("--no-raw", action="store_true",
+                        help="Skip rawpy; let Pillow try RAW files (DNG/NEF/ARW).")
+    parser.add_argument("--no-video-stills", action="store_true",
+                        help="Do not flag TV/iTunes-style video frame grabs.")
+    parser.add_argument("--max-video-still-mp", type=float, default=3.0,
+                        help="Video-still tier-1 max megapixels (default: 3).")
+    parser.add_argument("--video-aspect-tolerance", type=float, default=0.025,
+                        help="Aspect-ratio match tolerance for video-still detection.")
+    parser.add_argument("--quiet", action="store_true",
+                        help="Suppress per-file log lines.")
+
+    parser.add_argument("--min-width", type=int, default=300)
+    parser.add_argument("--min-height", type=int, default=300)
+    parser.add_argument("--min-megapixels", type=float, default=0.12)
+    parser.add_argument("--min-file-size", type=int, default=25_000)
+    parser.add_argument("--min-entropy", type=float, default=2.5)
+    parser.add_argument("--min-bytes-per-pixel", type=float, default=0.03)
+    parser.add_argument("--min-aspect", type=float, default=0.25)
+    parser.add_argument("--max-aspect", type=float, default=4.0)
+    parser.add_argument("--max-flat-stddev", type=float, default=8.0,
+                        help="Mean channel stddev below this is 'flat'.")
+    parser.add_argument("--junk-score", type=int, default=5,
+                        help="Flag when score >= this.")
+
+    args = parser.parse_args()
+
+    root = args.root.resolve()
+    if not root.is_dir():
+        sys.exit(f"root is not a directory: {root}")
+
+    junk_dir = root / args.junk_dir
+    junk_dir.mkdir(exist_ok=True)
+
+    paths, interrupted = collect_image_paths(
+        root, junk_dir, recursive=args.recursive
+    )
+    if interrupted:
+        print_summary(
+            scanned=0,
+            flagged=0,
+            kept=0,
+            junk_dir=junk_dir,
+            dry_run=args.dry_run,
+            interrupted=True,
+        )
+        return 130
+
+    scope = "recursively" if args.recursive else "top-level only"
+    print(f"Scanning {root} ({scope}); found {len(paths)} image(s).")
+    if not paths and not args.recursive:
+        print(
+            "No top-level images found. "
+            "If your images are in subfolders, rerun with --recursive.",
+            file=sys.stderr,
+        )
+
+    scanned, kept, flagged, interrupted = scan_images(paths, args)
+
+    moved = 0
+    if not interrupted:
+        moved, relocate_interrupted = relocate_flagged(flagged, junk_dir, args)
+        interrupted = relocate_interrupted
+
+    print_summary(
+        scanned=scanned,
+        flagged=moved,
+        kept=kept,
+        junk_dir=junk_dir,
+        dry_run=args.dry_run,
+        interrupted=interrupted,
+    )
+    return 130 if interrupted else 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        raise SystemExit(130)

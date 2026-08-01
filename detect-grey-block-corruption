@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/Users/chris/.bin/.lm-sort-images-venv/bin/python3
 """
 Detect images with horizontal grey-block corruption.
 
@@ -81,6 +81,10 @@ ANALYSIS_MAX_SIZE = 1024
 _heif_registered = False
 
 
+class DecoderUnavailableError(RuntimeError):
+    """Raised when a file format needs an unavailable optional decoder."""
+
+
 @dataclass(frozen=True)
 class CorruptionReport:
     path: str
@@ -118,9 +122,18 @@ def ensure_heif_opener() -> None:
         import pillow_heif
 
         pillow_heif.register_heif_opener()
-    except ImportError:
-        pass
+    except ImportError as exc:
+        raise DecoderUnavailableError(
+            "HEIC/HEIF support requires pillow-heif; install it in the Python "
+            "environment running this script"
+        ) from exc
     _heif_registered = True
+
+
+def ensure_required_decoders(paths: list[Path]) -> None:
+    """Fail before scanning when discovered formats need unavailable codecs."""
+    if any(path.suffix.lower() in HEIF_SUFFIXES for path in paths):
+        ensure_heif_opener()
 
 
 def validate_image_magic(path: Path, suffix: str) -> None:
@@ -176,8 +189,10 @@ def validate_image_magic(path: Path, suffix: str) -> None:
 
 
 def load_rgb_image(path: Path, *, max_size: int = ANALYSIS_MAX_SIZE) -> Image.Image:
-    ensure_heif_opener()
     suffix = path.suffix.lower()
+
+    if suffix in HEIF_SUFFIXES:
+        ensure_heif_opener()
 
     if suffix in RAW_SUFFIXES:
         try:
@@ -357,6 +372,18 @@ def detect_grey_block_corruption(
         with load_rgb_image(path, max_size=max_analysis_size) as image:
             metrics = row_metrics(image)
             height = len(metrics)
+    except DecoderUnavailableError as exc:
+        return CorruptionReport(
+            path=str(path),
+            corrupted=False,
+            boundary_y=None,
+            corrupt_height=0,
+            corrupt_ratio=0.0,
+            good_variance=0.0,
+            corrupt_variance=0.0,
+            corrupt_grey=None,
+            reason=f"decoder unavailable: {exc}",
+        )
     except (UnidentifiedImageError, OSError, ValueError, SyntaxError, MemoryError, Image.DecompressionBombError) as exc:
         return CorruptionReport(
             path=str(path),
