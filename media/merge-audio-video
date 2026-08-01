@@ -1,0 +1,35 @@
+#!/usr/bin/env zsh
+# Merge a separated video and audio stream (as produced by yt-dlp / ffmpeg
+# separate-stream downloads) into a single MP4, then delete the sources.
+#
+# Usage:
+#   merge-audio-video <base_filename>
+#
+# Looks for <base>.video.* and <base>.audio.* and writes <base>.mp4.
+# Source files are deleted only after a successful ffmpeg run.
+# Requires ffmpeg.
+
+set -e
+
+if [[ $# -ne 1 || -z "$1" ]]; then
+  echo "Usage: merge-audio-video <base_filename>" >&2
+  exit 1
+fi
+
+base="$1"
+video_file=("${base}.video".*)
+audio_file=("${base}.audio".*)
+
+if [[ ! -f "${video_file}" || ! -f "${audio_file}" ]]; then
+  echo "Error: video or audio file not found for base '${base}'." >&2
+  echo "Expected: ${base}.video.* and ${base}.audio.*" >&2
+  exit 1
+fi
+
+output_file="${base}.mp4"
+
+echo "Merging '${video_file}' and '${audio_file}' into '${output_file}'..."
+ffmpeg -i "${video_file}" -i "${audio_file}" -c:v copy -c:a copy "${output_file}"
+
+rm -f "${video_file}" "${audio_file}"
+echo "Done. Removed source streams."

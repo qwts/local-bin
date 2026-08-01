@@ -1,0 +1,43 @@
+#!/usr/bin/env zsh
+# Convert an SDR video to a HDR MP4 (Rec.2020 / SMPTE ST 2084) using ffmpeg.
+#
+# Usage:
+#   sdr-to-hdr <input_file>
+#
+# Output is written next to the input as <basename>.hdr.mp4.
+# Requires ffmpeg built with libx265, zscale (zimg), and the
+# vibrance / huesaturation / curves / deband / noise filters.
+
+set -e
+
+if [[ $# -ne 1 || ! -f "$1" ]]; then
+  echo "Usage: sdr-to-hdr <input_file>" >&2
+  exit 1
+fi
+
+input_file="$1"
+output_file="${input_file%.*}.hdr.mp4"
+
+echo "Converting '${input_file}' from SDR to HDR as '${output_file}'..."
+
+ffmpeg -i "$input_file" \
+  -vf "noise=alls=3:allf=t+u,\
+zscale=pin=709:tin=709:min=709:rin=limited:p=709:t=709:m=709:r=full,\
+format=gbrpf32le,\
+deband=1thr=0.015:2thr=0.015:3thr=0.015:4thr=0.015:range=16:blur=false:coupling=true,\
+zscale=p=2020:t=smpte2084:m=2020_ncl:r=full,\
+vibrance=intensity=-0.5:alternate=0,\
+vibrance=intensity=0.25:alternate=1,\
+curves=all='0/0 0.1/0.25 0.3/0.54 0.75/1',\
+curves=all='0/0 0.3/0.16 0.8/0.78 0.9/0.95 1/1',\
+noise=alls=2:allf=p+t,\
+format=yuv420p10le" \
+  -c:v libx265 \
+  -x265-params "keyint=500:scenecut=75:scenecut-bias=15:min-cu-size=8:sao=0:aq-mode=3:aq-strength=0.5:cbqpoffs=-6:crqpoffs=-6:hdr10=1:hdr10-opt=1" \
+  -crf 18 -preset medium \
+  -c:a copy \
+  -colorspace bt2020nc -color_range tv \
+  -tag:v hvc1 -profile main10 \
+  -b:v 15M -maxrate 35M -bufsize 50M \
+  -g 48 -keyint_min 48 -bf 3 -b_strategy 1 -sc_threshold 40 \
+  "$output_file"
