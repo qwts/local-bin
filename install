@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# Install home-bin commands into ~/.local/bin via symlinks.
+#
+# Safe to re-run on a fresh clone or an existing machine. After running,
+# commands are reachable on PATH via ~/.local/bin only (no ~/.bin entries).
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=new-machine/lib/install.sh
+source "$REPO_ROOT/new-machine/lib/install.sh"
+
+LOCAL_BIN="${HOME}/.local/bin"
+CATEGORIES=(images rename files media)
+MANIFEST="$(home_bin_config_dir)/linked-commands"
+RUN_SHIM="$LOCAL_BIN/home-bin-run"
+
+# If the repo lives on an external volume, verify the mount is present so a
+# missing volume is a clear message instead of a dangling-symlink failure.
+check_repo_mounted() {
+    if [[ ! -d "$REPO_ROOT" ]]; then
+        echo "Error: repo root not found: $REPO_ROOT" >&2
+        echo "If it lives on an external volume, mount it and re-run." >&2
+        exit 1
+    fi
+    case "$REPO_ROOT" in
+        /Volumes/*)
+            if ! df "$REPO_ROOT" >/dev/null 2>&1; then
+                echo "Error: volume for $REPO_ROOT is not mounted." >&2
+                echo "Mount the external drive and re-run." >&2
+                exit 1
+            fi
+            ;;
+    esac
+}
+
+# Emit a small wrapper that checks the repo is mounted before exec'ing the
+# real script, so a missing volume tells you instead of failing blindly.
+write_run_shim() {
+    cat >"$RUN_SHIM" <<'SHIM'
+#!/usr/bin/env bash
+# home-bin-run <command> [args...] — exec a home-bin command, but first
+# verify the repo (which may live on an external volume) is mounted.
+set -euo pipefail
+
+cmd="${1:-}"
+if [[ -z "$cmd" ]]; then
+    echo "Usage: home-bin-run <command> [args...]" >&2
+    exit 2
+fi
+shift
+
+target="${HOME}/.local/bin/$cmd"
+if [[ ! -L "$target" && ! -e "$target" ]]; then
+    echo "Error: home-bin command not linked in ~/.local/bin: $cmd" >&2
+    exit 1
+fi
+
+# Resolve the symlink to the real script inside the repo.
+real="$(readlink "$target" 2>/dev/null || printf '%s' "$target")"
+
+if [[ ! -e "$real" ]]; then
+    case "$real" in
+        /Volumes/*)
+            echo "Error: $cmd lives on an unmounted volume: $real" >&2
+            echo "Mount the external drive and try again." >&2
+            ;;
+        *)
+            echo "Error: $cmd target is missing: $real" >&2
+            echo "Re-run ~/.bin/install to refresh links." >&2
+            ;;
+    esac
+    exit 1
+fi
+
+exec "$target" "$@"
+SHIM
+    chmod +x "$RUN_SHIM"
+}
+
+check_repo_mounted
+
+# Python modules imported by other scripts, not commands themselves.
+SKIP_NAMES=(trash_util.py)
+
+is_skip_name() {
+    local needle="$1" name
+    for name in "${SKIP_NAMES[@]}"; do
+        [[ "$name" == "$needle" ]] && return 0
+    done
+    return 1
+}
+
+mkdir -p "$LOCAL_BIN" "$(dirname "$MANIFEST")"
+touch "$MANIFEST"
+
+# Collect desired "name<TAB>target" pairs into a temp file.
+desired_file="$(mktemp)"
+# shellcheck disable=SC2064
+trap 'rm -f "$desired_file"' RETURN
+
+while IFS= read -r -d '' path; do
+    name="$(basename "$path")"
+    if is_skip_name "$name"; then
+        continue
+    fi
+    if [[ ! -x "$path" ]]; then
+        continue
+    fi
+    printf '%s\t%s\n' "$name" "$path" >>"$desired_file"
+done < <(find "${CATEGORIES[@]/#/$REPO_ROOT/}" -maxdepth 1 -type f -print0)
+
+# Create / refresh desired links.
+linked=0
+while IFS=$'\t' read -r name target; do
+    ln -sfn "$target" "$LOCAL_BIN/$name"
+    linked=$((linked + 1))
+done < <(sort "$desired_file")
+
+# Prune stale managed links: names we previously linked that point into this
+# repo but are no longer in the desired set (covers renames like rmv -> rsync-move).
+pruned=0
+while IFS= read -r old_name; do
+    [[ -n "$old_name" ]] || continue
+    if grep -qF "$(printf '%s\t' "$old_name")" "$desired_file"; then
+        continue
+    fi
+    link="$LOCAL_BIN/$old_name"
+    if [[ -L "$link" ]]; then
+        resolved="$(readlink "$link")"
+        case "$resolved" in
+            "$REPO_ROOT"/*)
+                rm -f "$link"
+                pruned=$((pruned + 1))
+                ;;
+        esac
+    fi
+done < "$MANIFEST"
+
+# Rewrite the manifest with the current desired set.
+manifest_tmp="$(mktemp)"
+cut -f1 "$desired_file" | sort >"$manifest_tmp"
+mv "$manifest_tmp" "$MANIFEST"
+
+# Ensure ~/.local/bin is on PATH for this process and future shells.
+export_local_bin_to_path
+ensure_local_bin_in_zshrc "${HOME}/.zshrc"
+
+write_run_shim
+
+echo "linked $linked command(s) into $LOCAL_BIN"
+if [[ "$pruned" -gt 0 ]]; then
+    echo "pruned $pruned stale managed link(s)"
+fi
+echo "open a new shell or: export PATH=\"${HOME}/.local/bin:\$PATH\""

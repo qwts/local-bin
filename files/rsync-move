@@ -10,7 +10,7 @@ DRY_RUN=""
 trap 'echo ""; echo "Interrupted — already transferred files may have been removed; remaining source files are untouched."; exit 1' INT TERM
 
 if [[ -z "${1:-}" || -z "${2:-}" ]]; then
-    echo "Usage: rmv <source_dir> <destination_dir> [rsync options]"
+    echo "Usage: rsync-move <source_dir> <destination_dir> [rsync options]"
     exit 1
 fi
 
