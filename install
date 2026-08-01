@@ -10,7 +10,7 @@ REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
 source "$REPO_ROOT/lib/install.sh"
 
 LOCAL_BIN="${HOME}/.local/bin"
-CATEGORIES=(images rename files media)
+CATEGORIES=(images rename files media utils)
 MANIFEST="$(home_bin_config_dir)/linked-commands"
 RUN_SHIM="$LOCAL_BIN/home-bin-run"
 

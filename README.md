@@ -9,7 +9,8 @@ Scripts live in category directories inside this repo. The [`install`](install) 
 | `images/` | Detect/clean/sync images; LM Studio photo sorting |
 | `rename/` | Rename media by UUID, date, or SHA-256 |
 | `files/` | Directory-tree flatten/unflatten; verified rsync-move |
-| `media/` | Ollama vision CLI; m3u8/video grabber GUI |
+| `media/` | Ollama vision CLI; m3u8/video grabber GUI; SDR→HDR, Apple TV encode, A/V merge |
+| `utils/` | Small standalone utilities (epoch conversion) |
 
 > Fresh-Mac bootstrap (Homebrew, zsh dotfiles, GitHub CLI/SSH identity, fleet `authorized_keys`, Proton Pass, Devin) lives in a separate repo: [`qwts/managed-machine`](https://github.com/qwts/managed-machine). It clones home-bin at a pinned ref and runs `install` for you.
 
@@ -111,6 +112,17 @@ Default model is `gemma-4-e4b`. Override with `--model <name>`.
 |---|---|
 | `ollama-vl` | Query a local Ollama vision-language model via its OpenAI-compatible API. Stdlib only. |
 | `m3u8-grabber` | Tkinter GUI that uses `yt-dlp` to grab videos from page URLs (clipboard watch, gallery of related pages, VLC playback). Requires `ffmpeg`, `vlc`, and `yt-dlp` via brew. |
+| `sdr-to-hdr` | Convert an SDR video to a HDR MP4 (Rec.2020 / SMPTE ST 2084) with ffmpeg + libx265. Writes `<basename>.hdr.mp4` next to the input. |
+| `encode-for-apple-tv` | Re-encode a video for Apple TV (H.264 High@5.1, AAC stereo 48 kHz). Writes `<basename>-2.<ext>` next to the input. |
+| `merge-audio-video` | Merge separated `<base>.video.*` + `<base>.audio.*` streams into `<base>.mp4` and delete the sources on success. Requires `ffmpeg`. |
+
+---
+
+## `utils/` — Small standalone utilities
+
+| Script | Description |
+|---|---|
+| `epoch-to-iso` | Convert a Unix epoch timestamp to ISO 8601 (UTC). Use `-d`/`--day` to print the weekday name instead. |
 
 ---
 
@@ -165,3 +177,6 @@ Default model is `gemma-4-e4b`. Override with `--model <name>`.
 | [LM Studio](https://lmstudio.ai) | `lm-sort-images` |
 | [Ollama](https://ollama.com) | `ollama-vl` |
 | ffmpeg, vlc, yt-dlp | `m3u8-grabber` |
+| ffmpeg (libx265 + zscale) | `sdr-to-hdr` |
+| ffmpeg (libx264) | `encode-for-apple-tv` |
+| ffmpeg | `merge-audio-video` |
