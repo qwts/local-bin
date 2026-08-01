@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Bootstrap wrapper: install home-bin commands into ~/.local/bin.
+# Same as running ../install directly; kept for a uniform new-machine/setup-* list.
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+exec "$REPO_ROOT/install" "$@"

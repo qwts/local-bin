@@ -2,7 +2,7 @@
 
 Personal `~/.bin` scripts for image-pipeline work, file renaming, rsync helpers, and miscellaneous automation.
 
-Scripts live in category directories. Command names are **kebab-case** with no extensions (except importable Python modules like `trash_util.py`).
+Scripts live in category directories inside this repo. The [`install`](install) script symlinks the command-line tools into `~/.local/bin` (the only directory it puts on `PATH`), so command names are **kebab-case** with no extensions (except importable Python modules like `trash_util.py`).
 
 | Directory | Purpose |
 |---|---|
@@ -16,19 +16,41 @@ Scripts live in category directories. Command names are **kebab-case** with no e
 
 ## Setup
 
+Clone anywhere you like; the conventional location is `~/.bin`:
+
 ```bash
 git clone git@github.com:qwts/home-bin.git ~/.bin
+~/.bin/install
 ```
 
-Add category dirs to `PATH` in `~/.zshrc` (or run `new-machine/setup-zsh` on a fresh machine):
+`install` is idempotent and safe to re-run. It:
+
+1. Creates `~/.local/bin` if missing.
+2. Symlinks every executable under `images/`, `rename/`, `files/`, `media/` into `~/.local/bin` (skipping library modules like `trash_util.py`).
+3. Prunes stale managed links whose target still points into this repo but whose command was renamed or removed (tracked via `~/.config/home-bin/linked-commands`).
+4. Ensures a managed block in `~/.zshrc` exports `~/.local/bin` on `PATH` (rewrites the block in place; never touches lines outside the markers, and prints a note if `~/.bin` still appears in `~/.zshrc` outside the block).
+5. Writes a `home-bin-run` shim into `~/.local/bin`.
+
+Open a new shell afterwards (or `export PATH="${HOME}/.local/bin:${PATH}"`) so the new links resolve.
+
+### External volumes
+
+If you keep the repo on an external drive (e.g. `/Volumes/added_storage/home-bin`) to save root-disk space, `install` verifies the volume is mounted before linking and exits with a clear message if it is not. At run time, invoke commands through the shim so a missing mount tells you instead of failing with a dangling-symlink error:
 
 ```bash
-export PATH="${HOME}/.local/bin:${PATH}"
-for _home_bin_dir in "${HOME}/.bin"/{images,rename,files,media}; do
-  [[ -d "${_home_bin_dir}" ]] && PATH="${_home_bin_dir}:${PATH}"
-done
-unset _home_bin_dir
+home-bin-run rsync-move /src /dst
 ```
+
+The shim resolves the symlink, checks the target exists, and prints `Mount the external drive and try again.` when the repo's volume is not mounted.
+
+### Update / migrate an existing machine
+
+```bash
+git -C ~/.bin pull
+~/.bin/install
+```
+
+Re-running `install` after a pull refreshes the symlinks and prunes any renamed-away commands (e.g. the old `rmv` → `rsync-move` rename). There is no separate `migrate-machine` step — `install` is the migration path.
 
 ### Python venv (required by the image pipeline scripts)
 
@@ -49,10 +71,11 @@ After cloning on a fresh Mac:
 ~/.bin/new-machine/setup-zsh
 ~/.bin/new-machine/setup-git-hooks
 ~/.bin/new-machine/setup-gh
+~/.bin/new-machine/setup-bin
 ~/.bin/new-machine/setup-proton-pass
 ```
 
-`setup-brew` installs Homebrew if missing (the installer wires `brew shellenv` into your shell when needed). `setup-git-hooks` installs gitleaks via brew, then sets `core.hooksPath` to `new-machine/git-hooks/` so pre-commit runs `gitleaks protect --staged` before each commit. `setup-zsh` installs starter `~/.zshenv`, `~/.zprofile`, and `~/.zshrc` (wires `~/.bin/{images,rename,files,media}` into `PATH`) only when each file is missing; existing files are never overwritten. `setup-gh` installs the GitHub CLI via brew, sets `git_protocol` to SSH, generates a per-machine RSA 4096 key at `~/.ssh/id_rsa_github` when missing, appends that public key to `new-machine/ssh/authorized_keys` (commit/push so other machines see it), syncs that file into a managed block in `~/.ssh/authorized_keys`, wires `Host github.com` in `~/.ssh/config`, runs `gh auth login` only if needed, uploads the public key for both authentication and signing, sets global `user.name` to your GitHub login (not display name) and `user.email` to the private `{id}+{login}@users.noreply.github.com` address, and configures global Git SSH commit/tag signing (`gpg.format=ssh`, `commit.gpgsign=true`). `setup-proton-pass` installs the [Proton Pass CLI](https://proton.me/pass/cli) via Proton's official install script when missing, and ensures `~/.local/bin` is on `PATH` in `~/.zshrc` (where the installer places `pass-cli`). All setup scripts are safe to re-run.
+`setup-brew` installs Homebrew if missing (the installer wires `brew shellenv` into your shell when needed). `setup-git-hooks` installs gitleaks via brew, then sets `core.hooksPath` to `new-machine/git-hooks/` so pre-commit runs `gitleaks protect --staged` before each commit. `setup-zsh` installs starter `~/.zshenv`, `~/.zprofile`, and `~/.zshrc` only when each file is missing; existing files are never overwritten — `install` (or `setup-bin`) is what keeps `~/.local/bin` on `PATH` on living machines. `setup-gh` installs the GitHub CLI via brew, sets `git_protocol` to SSH, generates a per-machine RSA 4096 key at `~/.ssh/id_rsa_github` when missing, appends that public key to `new-machine/ssh/authorized_keys` (commit/push so other machines see it), syncs that file into a managed block in `~/.ssh/authorized_keys`, wires `Host github.com` in `~/.ssh/config`, runs `gh auth login` only if needed, uploads the public key for both authentication and signing, sets global `user.name` to your GitHub login (not display name) and `user.email` to the private `{id}+{login}@users.noreply.github.com` address, and configures global Git SSH commit/tag signing (`gpg.format=ssh`, `commit.gpgsign=true`). `setup-bin` runs `install`. `setup-proton-pass` installs the [Proton Pass CLI](https://proton.me/pass/cli) via Proton's official install script when missing (it lands in `~/.local/bin`). All setup scripts are safe to re-run.
 
 ### exiftool (required by rename scripts)
 
@@ -120,8 +143,8 @@ Default model is `gemma-4-e4b`. Override with `--model <name>`.
 ## Naming convention
 
 - **Directories** group by use (`images`, `rename`, `files`, `media`, `new-machine`).
-- **Commands** are kebab-case verbs/nouns with no `.sh` / `.py` suffix so they read as CLI tools on `PATH`.
-- **Libraries** keep a language extension (`trash_util.py`) and are not documented as commands.
+- **Commands** are kebab-case verbs/nouns with no `.sh` / `.py` suffix so they read as CLI tools; `install` symlinks them into `~/.local/bin`.
+- **Libraries** keep a language extension (`trash_util.py`) and are skipped by `install`.
 - **Bootstrap** scripts stay under `new-machine/` and are invoked by full path.
 
 ### Renames in this layout
