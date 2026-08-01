@@ -10,7 +10,8 @@ Scripts live in category directories inside this repo. The [`install`](install) 
 | `rename/` | Rename media by UUID, date, or SHA-256 |
 | `files/` | Directory-tree flatten/unflatten; verified rsync-move |
 | `media/` | Ollama vision CLI; m3u8/video grabber GUI |
-| `new-machine/` | Fresh-Mac bootstrap (not on `PATH`; run by full path) |
+
+> Fresh-Mac bootstrap (Homebrew, zsh dotfiles, GitHub CLI/SSH identity, fleet `authorized_keys`, Proton Pass, Devin) lives in a separate repo: [`qwts/managed-machine`](https://github.com/qwts/managed-machine). It clones home-bin at a pinned ref and runs `install` for you.
 
 ---
 
@@ -62,21 +63,13 @@ pip install -r ~/.bin/requirements.txt
 
 Activate the venv before running any Python image-pipeline script, or prefix with `source ~/.bin/.lm-sort-images-venv/bin/activate &&`.
 
-### New machine bootstrap
-
-After cloning on a fresh Mac:
+### Repo-local git hooks (optional)
 
 ```bash
-~/.bin/new-machine/setup-brew
-~/.bin/new-machine/setup-zsh
-~/.bin/new-machine/setup-git-hooks
-~/.bin/new-machine/setup-gh
-~/.bin/new-machine/setup-bin
-~/.bin/new-machine/setup-proton-pass
-~/.bin/new-machine/setup-devin
+~/.bin/setup-git-hooks
 ```
 
-`setup-brew` installs Homebrew if missing (the installer wires `brew shellenv` into your shell when needed). `setup-git-hooks` installs gitleaks via brew, then sets `core.hooksPath` to `new-machine/git-hooks/` so pre-commit runs `gitleaks protect --staged` before each commit. `setup-zsh` installs starter `~/.zshenv`, `~/.zprofile`, and `~/.zshrc` only when each file is missing; existing files are never overwritten — `install` (or `setup-bin`) is what keeps `~/.local/bin` on `PATH` on living machines. `setup-gh` installs the GitHub CLI via brew, sets `git_protocol` to SSH, generates a per-machine RSA 4096 key at `~/.ssh/id_rsa_github` when missing, appends that public key to `new-machine/ssh/authorized_keys` (commit/push so other machines see it), syncs that file into a managed block in `~/.ssh/authorized_keys`, wires `Host github.com` in `~/.ssh/config`, runs `gh auth login` (or `gh auth refresh` when already logged in) requesting `admin:public_key` and `admin:ssh_signing_key` so key upload works on first run, uploads the public key for both authentication and signing, sets global `user.name` to your GitHub login (not display name) and `user.email` to the private `{id}+{login}@users.noreply.github.com` address, and configures global Git SSH commit/tag signing (`gpg.format=ssh`, `commit.gpgsign=true`). `setup-bin` runs `install`. `setup-proton-pass` installs the [Proton Pass CLI](https://proton.me/pass/cli) via Proton's official install script when missing (it lands in `~/.local/bin`). `setup-devin` installs the [Devin CLI](https://docs.devin.ai/cli) via Cognition's official install script when missing (it lands in `~/.local/bin`). All setup scripts are safe to re-run.
+Installs gitleaks via brew (if missing) and sets `core.hooksPath=git-hooks` so pre-commit runs `gitleaks protect --staged` before each commit. Re-runnable.
 
 ### exiftool (required by rename scripts)
 
@@ -143,10 +136,9 @@ Default model is `gemma-4-e4b`. Override with `--model <name>`.
 
 ## Naming convention
 
-- **Directories** group by use (`images`, `rename`, `files`, `media`, `new-machine`).
+- **Directories** group by use (`images`, `rename`, `files`, `media`).
 - **Commands** are kebab-case verbs/nouns with no `.sh` / `.py` suffix so they read as CLI tools; `install` symlinks them into `~/.local/bin`.
 - **Libraries** keep a language extension (`trash_util.py`) and are skipped by `install`.
-- **Bootstrap** scripts stay under `new-machine/` and are invoked by full path.
 
 ### Renames in this layout
 

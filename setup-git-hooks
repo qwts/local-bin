@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
+# Enable repo-local gitleaks pre-commit hooks for home-bin.
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-HOOKS_DIR="new-machine/git-hooks"
+REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
+HOOKS_DIR="git-hooks"
 
 cd "$REPO_ROOT"
 

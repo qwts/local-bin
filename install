@@ -6,8 +6,8 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
-# shellcheck source=new-machine/lib/install.sh
-source "$REPO_ROOT/new-machine/lib/install.sh"
+# shellcheck source=lib/install.sh
+source "$REPO_ROOT/lib/install.sh"
 
 LOCAL_BIN="${HOME}/.local/bin"
 CATEGORIES=(images rename files media)

@@ -8,7 +8,7 @@ if command -v gitleaks >/dev/null 2>&1; then
 fi
 
 if ! command -v brew >/dev/null 2>&1; then
-    echo "Error: brew required — run new-machine/setup-brew first" >&2
+    echo "Error: brew required — install Homebrew first, then re-run" >&2
     exit 1
 fi
 
