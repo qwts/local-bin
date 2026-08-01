@@ -88,16 +88,41 @@ add_key_to_agent() {
     echo "SSH key loaded into agent"
 }
 
+# Scopes required to upload authentication + signing SSH keys via the API.
+GH_SSH_KEY_SCOPES="admin:public_key,admin:ssh_signing_key"
+
+# Return 0 if the active github.com account already has both SSH key scopes.
+gh_has_ssh_key_scopes() {
+    local scopes
+    scopes="$(
+        gh auth status -h github.com --json hosts --jq '
+            (.hosts["github.com"] // [])[]
+            | select(.active == true)
+            | (.scopes // "")
+        ' 2>/dev/null || true
+    )"
+    [[ "$scopes" == *"admin:public_key"* && "$scopes" == *"admin:ssh_signing_key"* ]]
+}
+
 ensure_gh_auth() {
     if gh auth status -h github.com >/dev/null 2>&1; then
         echo "Already authenticated with GitHub:"
+        gh auth status -h github.com
+        if gh_has_ssh_key_scopes; then
+            echo "Token already has SSH key scopes ($GH_SSH_KEY_SCOPES)"
+            return 0
+        fi
+        echo "Token missing SSH key scopes — refreshing (browser)..."
+        gh auth refresh -h github.com -s "$GH_SSH_KEY_SCOPES"
         gh auth status -h github.com
         return 0
     fi
 
     echo "Not logged in — starting GitHub authentication (browser)..."
-    # Key generation/upload is handled by this script.
-    gh auth login -h github.com -p ssh -w --skip-ssh-key
+    # Key generation/upload is handled by this script; request the scopes
+    # needed for gh ssh-key add (auth + signing) up front so a second
+    # refresh is not required on first run.
+    gh auth login -h github.com -p ssh -w --skip-ssh-key -s "$GH_SSH_KEY_SCOPES"
     gh auth status -h github.com
 }
 
