@@ -1,6 +1,6 @@
 #!/usr/bin/env zsh
 
-# rename_to_sha256.zsh - Improved RAW support
+# rename-to-sha256 - Improved RAW support
 # Renames files to <sha256>.<correct_ext>, updates metadata, then moves to ./completed/
 
 if [[ $# -eq 0 ]]; then

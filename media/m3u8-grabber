@@ -2,7 +2,7 @@
 """m3u8 grabber - a small Tkinter GUI for grabbing videos from page URLs.
 
 Usage:
-    python3 m3u8_grabber.py
+    python3 m3u8-grabber
 
 Prereqs (macOS):
     brew install ffmpeg vlc yt-dlp
