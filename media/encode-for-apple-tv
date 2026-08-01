@@ -4,7 +4,8 @@
 # Usage:
 #   encode-for-apple-tv <input_file>
 #
-# Output is written next to the input as <basename>-2.<ext>.
+# Output is written next to the input as <basename>-2.mp4 (always MP4, since
+# the encode is H.264 + AAC, which WebM and some other containers cannot hold).
 # Requires ffmpeg with libx264.
 
 set -e
@@ -15,9 +16,8 @@ if [[ $# -ne 1 || ! -f "$1" ]]; then
 fi
 
 input_file="$1"
-ext="${input_file##*.}"
 filename="${input_file%.*}"
-output_file="${filename}-2.${ext}"
+output_file="${filename}-2.mp4"
 
 echo "Encoding '${input_file}' for Apple TV as '${output_file}'..."
 
