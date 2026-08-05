@@ -1,6 +1,6 @@
 # home-bin
 
-Personal `~/.bin` scripts for image-pipeline work, file renaming, rsync helpers, and miscellaneous automation.
+Personal `~/.bin` scripts for image-pipeline work, file renaming, rsync helpers, DNS management, and miscellaneous automation.
 
 Scripts live in category directories inside this repo. The [`install`](install) script symlinks the command-line tools into `~/.local/bin` (the only directory it puts on `PATH`), so command names are **kebab-case** with no extensions (except importable Python modules like `trash_util.py`).
 
@@ -11,6 +11,7 @@ Scripts live in category directories inside this repo. The [`install`](install) 
 | `files/` | Directory-tree flatten/unflatten; verified rsync-move |
 | `media/` | Ollama vision CLI; m3u8/video grabber GUI; SDR→HDR, Apple TV encode, A/V merge |
 | `utils/` | Small standalone utilities (epoch conversion) |
+| `dns/` | DNS provider automation |
 
 > Fresh-Mac bootstrap (Homebrew, zsh dotfiles, GitHub CLI/SSH identity, fleet `authorized_keys`, Proton Pass, Devin) lives in a separate repo: [`qwts/managed-machine`](https://github.com/qwts/managed-machine). It clones home-bin at a pinned ref and runs `install` for you.
 
@@ -28,7 +29,7 @@ git clone git@github.com:qwts/home-bin.git ~/.bin
 `install` is idempotent and safe to re-run. It:
 
 1. Creates `~/.local/bin` if missing.
-2. Symlinks every executable under `images/`, `rename/`, `files/`, `media/` into `~/.local/bin` (skipping library modules like `trash_util.py`).
+2. Symlinks every executable under `images/`, `rename/`, `files/`, `media/`, `utils/`, and `dns/` into `~/.local/bin` (skipping library modules like `trash_util.py`).
 3. Prunes stale managed links whose target still points into this repo but whose command was renamed or removed (tracked via `~/.config/home-bin/linked-commands`).
 4. Ensures a managed block in `~/.zshrc` exports `~/.local/bin` on `PATH` (rewrites the block in place; never touches lines outside the markers, and prints a note if `~/.bin` still appears in `~/.zshrc` outside the block).
 5. Writes a `home-bin-run` shim into `~/.local/bin`.
@@ -123,6 +124,50 @@ Default model is `gemma-4-e4b`. Override with `--model <name>`.
 | Script | Description |
 |---|---|
 | `epoch-to-iso` | Convert a Unix epoch timestamp to ISO 8601 (UTC). Use `-d`/`--day` to print the weekday name instead. |
+
+---
+
+## `dns/` — DNS automation
+
+| Script | Description |
+|---|---|
+| `cloudflare-dns` | Inspect or idempotently ensure a Cloudflare DNS record through the v4 API. Reads `CLOUDFLARE_API_TOKEN` (or `CF_API_TOKEN`); the token needs `Zone:Read` and `DNS:Edit` for the target zone. Legacy keys are supported with `CLOUDFLARE_API_KEY`/`CF_API_KEY` and `CLOUDFLARE_EMAIL`/`CF_API_EMAIL`. |
+
+New records use Cloudflare's automatic TTL by default. Pass `--ttl` to enforce
+a specific TTL on either a new or matching existing record.
+
+Example — ensure an apex TXT value exists without replacing other apex TXT records:
+
+```bash
+export CLOUDFLARE_API_TOKEN='...'
+cloudflare-dns ensure \
+  --zone qwts.org \
+  --type TXT \
+  --name @ \
+  --content 'sl-verification=qmoexzeilvxtqzjcbfrfdfcwnibybc'
+```
+
+MX and URI records require an explicit priority:
+
+```bash
+cloudflare-dns ensure \
+  --zone qwts.org \
+  --type MX \
+  --name @ \
+  --priority 10 \
+  --content 'mx1.simplelogin.co'
+```
+
+For CNAMEs that must stay DNS-only, explicitly disable Cloudflare proxying:
+
+```bash
+cloudflare-dns ensure \
+  --zone qwts.org \
+  --type CNAME \
+  --name 'dkim._domainkey' \
+  --proxied false \
+  --content 'dkim._domainkey.simplelogin.co'
+```
 
 ---
 

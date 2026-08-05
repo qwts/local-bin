@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""Safely ensure or inspect a Cloudflare DNS record using the v4 API.
+
+Authentication is read from a scoped API token (preferred), or from the legacy
+API key plus the Cloudflare account email. Tokens need Zone:Read and DNS:Edit
+permissions for the requested zone.
+"""
+
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+DEFAULT_API_BASE = "https://api.cloudflare.com/client/v4"
+SUPPORTED_TYPES = (
+    "A", "AAAA", "CAA", "CERT", "CNAME", "DNSKEY", "DS", "HTTPS",
+    "LOC", "MX", "NAPTR", "NS", "OPENPGPKEY", "PTR", "SMIMEA", "SRV",
+    "SSHFP", "SVCB", "TLSA", "TXT", "URI",
+)
+PROXIABLE_TYPES = ("A", "AAAA", "CNAME")
+PRIORITY_TYPES = ("MX", "URI")
+PATCH_FIELDS = (
+    "type", "name", "content", "ttl", "priority", "proxied", "data",
+    "comment", "tags", "settings",
+)
+
+
+class CloudflareError(RuntimeError):
+    """A Cloudflare API or configuration error."""
+
+
+class CloudflareClient:
+    def __init__(self, auth_headers, api_base=DEFAULT_API_BASE):
+        self.api_base = api_base.rstrip("/")
+        self.headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "home-bin-cloudflare-dns/1",
+            **auth_headers,
+        }
+
+    def request(self, method, path, query=None, body=None):
+        url = f"{self.api_base}{path}"
+        if query:
+            url += "?" + urllib.parse.urlencode(query)
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        request = urllib.request.Request(
+            url, data=data, headers=self.headers, method=method
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                payload = json.load(response)
+        except urllib.error.HTTPError as exc:
+            try:
+                payload = json.load(exc)
+                details = format_errors(payload)
+            except Exception:
+                details = exc.reason
+            raise CloudflareError(f"Cloudflare API returned HTTP {exc.code}: {details}") from exc
+        except urllib.error.URLError as exc:
+            raise CloudflareError(f"Could not reach Cloudflare API: {exc.reason}") from exc
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise CloudflareError("Cloudflare API returned an unreadable response") from exc
+
+        if not payload.get("success"):
+            raise CloudflareError(format_errors(payload))
+        return payload.get("result")
+
+
+def format_errors(payload):
+    errors = payload.get("errors") or []
+    if not errors:
+        return "Cloudflare API request failed"
+    return "; ".join(
+        f"{item.get('code')}: {item.get('message')}" if item.get("code") is not None
+        else str(item.get("message") or item)
+        for item in errors
+    )
+
+
+def auth_headers():
+    for name in ("CLOUDFLARE_API_TOKEN", "CF_API_TOKEN"):
+        value = os.environ.get(name)
+        if value:
+            return {"Authorization": f"Bearer {value}"}
+
+    key = os.environ.get("CLOUDFLARE_API_KEY") or os.environ.get("CF_API_KEY")
+    email = os.environ.get("CLOUDFLARE_EMAIL") or os.environ.get("CF_API_EMAIL")
+    if key and email:
+        return {"X-Auth-Key": key, "X-Auth-Email": email}
+    if key:
+        raise CloudflareError(
+            "An API key is set via CLOUDFLARE_API_KEY or CF_API_KEY, but legacy "
+            "API-key authentication also requires CLOUDFLARE_EMAIL or CF_API_EMAIL"
+        )
+    raise CloudflareError(
+        "Set CLOUDFLARE_API_TOKEN or CF_API_TOKEN to a token with Zone:Read and "
+        "DNS:Edit, or set CLOUDFLARE_API_KEY or CF_API_KEY together with "
+        "CLOUDFLARE_EMAIL or CF_API_EMAIL for legacy authentication"
+    )
+
+
+def zone_id_for(client, zone_name):
+    zones = client.request("GET", "/zones", {"name": zone_name, "status": "active"})
+    exact = [zone for zone in zones if zone.get("name", "").lower() == zone_name.lower()]
+    if not exact:
+        raise CloudflareError(
+            f"No active Cloudflare zone named {zone_name!r} is accessible with this token"
+        )
+    if len(exact) > 1:
+        raise CloudflareError(f"Multiple active Cloudflare zones matched {zone_name!r}")
+    return exact[0]["id"]
+
+
+def fqdn(record_name, zone_name):
+    name = record_name.rstrip(".")
+    zone = zone_name.rstrip(".")
+    if name in ("", "@"):
+        return zone
+    if name.lower() == zone.lower() or name.lower().endswith("." + zone.lower()):
+        return name
+    return f"{name}.{zone}"
+
+
+def matching_records(client, zone_id, record_type, record_name):
+    records = []
+    page = 1
+    per_page = 100
+    while True:
+        page_records = client.request(
+            "GET",
+            f"/zones/{zone_id}/dns_records",
+            {
+                "type": record_type,
+                "name": record_name,
+                "page": page,
+                "per_page": per_page,
+            },
+        )
+        records.extend(page_records)
+        if len(page_records) < per_page:
+            return records
+        page += 1
+
+
+def printable_record(record):
+    return {
+        key: record.get(key)
+        for key in ("id", "type", "name", "content", "priority", "ttl", "proxied")
+        if key in record
+    }
+
+
+def command_get(client, args):
+    zone_id = zone_id_for(client, args.zone)
+    name = fqdn(args.name, args.zone)
+    records = matching_records(client, zone_id, args.type, name)
+    print(json.dumps([printable_record(record) for record in records], indent=2))
+    return 0
+
+
+def command_ensure(client, args):
+    if args.type in PRIORITY_TYPES and args.priority is None:
+        required = " and ".join(PRIORITY_TYPES)
+        raise CloudflareError(f"{required} records require --priority")
+    if args.proxied is not None and args.type not in PROXIABLE_TYPES:
+        supported = ", ".join(PROXIABLE_TYPES)
+        raise CloudflareError(
+            f"--proxied is supported only for these record types: {supported}"
+        )
+
+    zone_id = zone_id_for(client, args.zone)
+    name = fqdn(args.name, args.zone)
+    records = matching_records(client, zone_id, args.type, name)
+    same_content = [
+        record for record in records if record.get("content") == args.content
+    ]
+    requested_settings = {}
+    if args.ttl is not None:
+        requested_settings["ttl"] = args.ttl
+    if args.priority is not None:
+        requested_settings["priority"] = args.priority
+    if args.proxied is not None:
+        requested_settings["proxied"] = args.proxied
+    exact = [
+        record for record in same_content
+        if all(record.get(key) == value for key, value in requested_settings.items())
+    ]
+
+    if exact:
+        print(f"unchanged: {args.type} {name} already has the requested content")
+        return 0
+
+    if same_content and requested_settings:
+        if len(same_content) > 1:
+            raise CloudflareError(
+                f"Multiple {args.type} records named {name!r} have content "
+                f"{args.content!r}; refusing to choose one to update"
+            )
+        record = same_content[0]
+        if args.dry_run:
+            changes = ", ".join(
+                f"{key}={record.get(key)!r}->{value!r}"
+                for key, value in requested_settings.items()
+                if record.get(key) != value
+            )
+            print(f"would update: {args.type} {name} {args.content} ({changes})")
+            return 0
+        update_body = {
+            key: record[key]
+            for key in PATCH_FIELDS
+            if record.get(key) is not None
+        }
+        update_body.update(requested_settings)
+        updated = client.request(
+            "PATCH",
+            f"/zones/{zone_id}/dns_records/{record['id']}",
+            body=update_body,
+        )
+        print("updated: " + json.dumps(printable_record(updated), sort_keys=True))
+        return 0
+
+    if args.dry_run:
+        print(f"would create: {args.type} {name} {args.content}")
+        return 0
+
+    body = {
+        "type": args.type,
+        "name": name,
+        "content": args.content,
+        "ttl": args.ttl if args.ttl is not None else 1,
+    }
+    if args.priority is not None:
+        body["priority"] = args.priority
+    if args.proxied is not None:
+        body["proxied"] = args.proxied
+    created = client.request("POST", f"/zones/{zone_id}/dns_records", body=body)
+    print("created: " + json.dumps(printable_record(created), sort_keys=True))
+    return 0
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        description="Inspect or idempotently create Cloudflare DNS records."
+    )
+    parser.add_argument(
+        "--api-base",
+        default=os.environ.get("CLOUDFLARE_API_BASE_URL", DEFAULT_API_BASE),
+        help=argparse.SUPPRESS,
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    get_parser = subparsers.add_parser("get", help="list matching records")
+    add_record_arguments(get_parser, content=False)
+    get_parser.set_defaults(handler=command_get)
+
+    ensure_parser = subparsers.add_parser(
+        "ensure", help="create a missing record or update requested settings"
+    )
+    add_record_arguments(ensure_parser, content=True)
+    ensure_parser.add_argument(
+        "--ttl",
+        type=int,
+        help=(
+            "TTL in seconds, or 1 for Cloudflare automatic; new records default "
+            "to automatic, while existing records change only when this is supplied"
+        ),
+    )
+    ensure_parser.add_argument(
+        "--priority",
+        type=int,
+        help="record priority (required for MX and URI records)",
+    )
+    ensure_parser.add_argument(
+        "--proxied",
+        type=parse_bool,
+        metavar="{true,false}",
+        help="explicitly enable or disable Cloudflare proxying",
+    )
+    ensure_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="show the change without creating or updating a record",
+    )
+    ensure_parser.set_defaults(handler=command_ensure)
+    return parser
+
+
+def add_record_arguments(parser, content):
+    parser.add_argument("--zone", required=True, help="zone apex, e.g. example.com")
+    parser.add_argument(
+        "--type", required=True, choices=SUPPORTED_TYPES, help="DNS record type"
+    )
+    parser.add_argument(
+        "--name", required=True, help="record name; use @ for the zone apex"
+    )
+    if content:
+        parser.add_argument("--content", required=True, help="exact record content")
+
+
+def parse_bool(value):
+    normalized = value.lower()
+    if normalized == "true":
+        return True
+    if normalized == "false":
+        return False
+    raise argparse.ArgumentTypeError("expected true or false")
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        client = CloudflareClient(auth_headers(), args.api_base)
+        return args.handler(client, args)
+    except CloudflareError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
