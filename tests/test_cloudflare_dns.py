@@ -71,7 +71,13 @@ class EnsureTtlTests(unittest.TestCase):
                 (
                     "PATCH",
                     "/zones/zone-id/dns_records/record-id",
-                    {"ttl": 3600},
+                    {
+                        "type": "TXT",
+                        "name": "example.com",
+                        "content": "verification=value",
+                        "ttl": 3600,
+                        "proxied": False,
+                    },
                 )
             ],
         )
@@ -134,7 +140,13 @@ class EnsureBranchTests(unittest.TestCase):
                 (
                     "PATCH",
                     "/zones/zone-id/dns_records/record-id",
-                    {"proxied": False},
+                    {
+                        "type": "CNAME",
+                        "name": "example.com",
+                        "content": "verification=value",
+                        "ttl": 1,
+                        "proxied": False,
+                    },
                 )
             ],
         )

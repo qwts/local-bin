@@ -22,6 +22,10 @@ SUPPORTED_TYPES = (
     "SSHFP", "SVCB", "TLSA", "TXT", "URI",
 )
 PROXIABLE_TYPES = ("A", "AAAA", "CNAME")
+PATCH_FIELDS = (
+    "type", "name", "content", "ttl", "priority", "proxied", "data",
+    "comment", "tags", "settings",
+)
 
 
 class CloudflareError(RuntimeError):
@@ -202,10 +206,16 @@ def command_ensure(client, args):
             )
             print(f"would update: {args.type} {name} {args.content} ({changes})")
             return 0
+        update_body = {
+            key: record[key]
+            for key in PATCH_FIELDS
+            if record.get(key) is not None
+        }
+        update_body.update(requested_settings)
         updated = client.request(
             "PATCH",
             f"/zones/{zone_id}/dns_records/{record['id']}",
-            body=requested_settings,
+            body=update_body,
         )
         print("updated: " + json.dumps(printable_record(updated), sort_keys=True))
         return 0
