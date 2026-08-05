@@ -21,6 +21,7 @@ SUPPORTED_TYPES = (
     "LOC", "MX", "NAPTR", "NS", "OPENPGPKEY", "PTR", "SMIMEA", "SRV",
     "SSHFP", "SVCB", "TLSA", "TXT", "URI",
 )
+PROXIABLE_TYPES = ("A", "AAAA", "CNAME")
 
 
 class CloudflareError(RuntimeError):
@@ -87,8 +88,8 @@ def auth_headers():
         return {"X-Auth-Key": key, "X-Auth-Email": email}
     if key:
         raise CloudflareError(
-            "CLOUDFLARE_API_KEY is set, but legacy API-key authentication also "
-            "requires CLOUDFLARE_EMAIL"
+            "An API key is set via CLOUDFLARE_API_KEY or CF_API_KEY, but legacy "
+            "API-key authentication also requires CLOUDFLARE_EMAIL or CF_API_EMAIL"
         )
     raise CloudflareError(
         "Set CLOUDFLARE_API_TOKEN to a token with Zone:Read and DNS:Edit, or set "
@@ -119,11 +120,24 @@ def fqdn(record_name, zone_name):
 
 
 def matching_records(client, zone_id, record_type, record_name):
-    return client.request(
-        "GET",
-        f"/zones/{zone_id}/dns_records",
-        {"type": record_type, "name": record_name, "per_page": 100},
-    )
+    records = []
+    page = 1
+    per_page = 100
+    while True:
+        page_records = client.request(
+            "GET",
+            f"/zones/{zone_id}/dns_records",
+            {
+                "type": record_type,
+                "name": record_name,
+                "page": page,
+                "per_page": per_page,
+            },
+        )
+        records.extend(page_records)
+        if len(page_records) < per_page:
+            return records
+        page += 1
 
 
 def printable_record(record):
@@ -145,6 +159,11 @@ def command_get(client, args):
 def command_ensure(client, args):
     if args.type == "MX" and args.priority is None:
         raise CloudflareError("MX records require --priority")
+    if args.proxied is not None and args.type not in PROXIABLE_TYPES:
+        supported = ", ".join(PROXIABLE_TYPES)
+        raise CloudflareError(
+            f"--proxied is supported only for these record types: {supported}"
+        )
 
     zone_id = zone_id_for(client, args.zone)
     name = fqdn(args.name, args.zone)

@@ -33,15 +33,15 @@ class FakeClient:
         raise AssertionError(f"unexpected request: {method} {path}")
 
 
-def args(ttl):
+def args(ttl=None, record_type="TXT", priority=None, proxied=None):
     return types.SimpleNamespace(
         zone="example.com",
-        type="TXT",
+        type=record_type,
         name="@",
         content="verification=value",
         ttl=ttl,
-        priority=None,
-        proxied=None,
+        priority=priority,
+        proxied=proxied,
         dry_run=False,
     )
 
@@ -97,6 +97,113 @@ class EnsureTtlTests(unittest.TestCase):
         self.assertEqual(run_ensure(client, args(ttl=None)), 0)
         self.assertEqual(client.writes[0][0], "POST")
         self.assertEqual(client.writes[0][2]["ttl"], 1)
+
+
+class EnsureBranchTests(unittest.TestCase):
+    def test_mx_requires_priority(self):
+        client = FakeClient([])
+
+        with self.assertRaisesRegex(
+            cloudflare_dns.CloudflareError, "MX records require --priority"
+        ):
+            run_ensure(client, args(record_type="MX"))
+        self.assertEqual(client.writes, [])
+
+    def test_proxied_updates_matching_record(self):
+        client = FakeClient([
+            {
+                "id": "record-id",
+                "type": "CNAME",
+                "name": "example.com",
+                "content": "verification=value",
+                "ttl": 1,
+                "proxied": True,
+            }
+        ])
+
+        self.assertEqual(
+            run_ensure(
+                client,
+                args(record_type="CNAME", proxied=False),
+            ),
+            0,
+        )
+        self.assertEqual(
+            client.writes,
+            [
+                (
+                    "PATCH",
+                    "/zones/zone-id/dns_records/record-id",
+                    {"proxied": False},
+                )
+            ],
+        )
+
+    def test_proxied_rejects_unsupported_record_type(self):
+        client = FakeClient([])
+
+        with self.assertRaisesRegex(
+            cloudflare_dns.CloudflareError,
+            "--proxied is supported only",
+        ):
+            run_ensure(client, args(record_type="TXT", proxied=False))
+        self.assertEqual(client.writes, [])
+
+    def test_multiple_same_content_records_refuse_ambiguous_update(self):
+        record = {
+            "type": "TXT",
+            "name": "example.com",
+            "content": "verification=value",
+            "ttl": 300,
+            "proxied": False,
+        }
+        client = FakeClient([
+            {"id": "record-one", **record},
+            {"id": "record-two", **record},
+        ])
+
+        with self.assertRaisesRegex(
+            cloudflare_dns.CloudflareError,
+            "Multiple TXT records",
+        ):
+            run_ensure(client, args(ttl=3600))
+        self.assertEqual(client.writes, [])
+
+
+class MatchingRecordsTests(unittest.TestCase):
+    def test_matching_records_fetches_every_page(self):
+        first_page = [
+            {
+                "id": f"record-{index}",
+                "type": "TXT",
+                "name": "example.com",
+                "content": f"other={index}",
+            }
+            for index in range(100)
+        ]
+        final_record = {
+            "id": "record-final",
+            "type": "TXT",
+            "name": "example.com",
+            "content": "verification=value",
+        }
+
+        class PaginatedClient:
+            def __init__(self):
+                self.pages = []
+
+            def request(self, method, path, query=None, body=None):
+                self.pages.append(query["page"])
+                return first_page if query["page"] == 1 else [final_record]
+
+        client = PaginatedClient()
+        records = cloudflare_dns.matching_records(
+            client, "zone-id", "TXT", "example.com"
+        )
+
+        self.assertEqual(len(records), 101)
+        self.assertEqual(records[-1], final_record)
+        self.assertEqual(client.pages, [1, 2])
 
 
 if __name__ == "__main__":
