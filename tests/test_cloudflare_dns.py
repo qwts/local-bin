@@ -106,14 +106,17 @@ class EnsureTtlTests(unittest.TestCase):
 
 
 class EnsureBranchTests(unittest.TestCase):
-    def test_mx_requires_priority(self):
-        client = FakeClient([])
+    def test_mx_and_uri_require_priority(self):
+        for record_type in ("MX", "URI"):
+            with self.subTest(record_type=record_type):
+                client = FakeClient([])
 
-        with self.assertRaisesRegex(
-            cloudflare_dns.CloudflareError, "MX records require --priority"
-        ):
-            run_ensure(client, args(record_type="MX"))
-        self.assertEqual(client.writes, [])
+                with self.assertRaisesRegex(
+                    cloudflare_dns.CloudflareError,
+                    "MX and URI records require --priority",
+                ):
+                    run_ensure(client, args(record_type=record_type))
+                self.assertEqual(client.writes, [])
 
     def test_proxied_updates_matching_record(self):
         client = FakeClient([

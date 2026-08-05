@@ -22,6 +22,7 @@ SUPPORTED_TYPES = (
     "SSHFP", "SVCB", "TLSA", "TXT", "URI",
 )
 PROXIABLE_TYPES = ("A", "AAAA", "CNAME")
+PRIORITY_TYPES = ("MX", "URI")
 PATCH_FIELDS = (
     "type", "name", "content", "ttl", "priority", "proxied", "data",
     "comment", "tags", "settings",
@@ -161,8 +162,9 @@ def command_get(client, args):
 
 
 def command_ensure(client, args):
-    if args.type == "MX" and args.priority is None:
-        raise CloudflareError("MX records require --priority")
+    if args.type in PRIORITY_TYPES and args.priority is None:
+        required = " and ".join(PRIORITY_TYPES)
+        raise CloudflareError(f"{required} records require --priority")
     if args.proxied is not None and args.type not in PROXIABLE_TYPES:
         supported = ", ".join(PROXIABLE_TYPES)
         raise CloudflareError(
@@ -267,7 +269,9 @@ def build_parser():
         ),
     )
     ensure_parser.add_argument(
-        "--priority", type=int, help="record priority (required for MX records)"
+        "--priority",
+        type=int,
+        help="record priority (required for MX and URI records)",
     )
     ensure_parser.add_argument(
         "--proxied",

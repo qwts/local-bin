@@ -147,7 +147,7 @@ cloudflare-dns ensure \
   --content 'sl-verification=qmoexzeilvxtqzjcbfrfdfcwnibybc'
 ```
 
-MX records require an explicit priority:
+MX and URI records require an explicit priority:
 
 ```bash
 cloudflare-dns ensure \
