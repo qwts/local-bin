@@ -153,6 +153,8 @@ def command_ensure(client, args):
         record for record in records if record.get("content") == args.content
     ]
     requested_settings = {}
+    if args.ttl is not None:
+        requested_settings["ttl"] = args.ttl
     if args.priority is not None:
         requested_settings["priority"] = args.priority
     if args.proxied is not None:
@@ -197,7 +199,7 @@ def command_ensure(client, args):
         "type": args.type,
         "name": name,
         "content": args.content,
-        "ttl": args.ttl,
+        "ttl": args.ttl if args.ttl is not None else 1,
     }
     if args.priority is not None:
         body["priority"] = args.priority
@@ -228,8 +230,12 @@ def build_parser():
     )
     add_record_arguments(ensure_parser, content=True)
     ensure_parser.add_argument(
-        "--ttl", type=int, default=1,
-        help="TTL in seconds, or 1 for Cloudflare automatic (default: 1)",
+        "--ttl",
+        type=int,
+        help=(
+            "TTL in seconds, or 1 for Cloudflare automatic; new records default "
+            "to automatic, while existing records change only when this is supplied"
+        ),
     )
     ensure_parser.add_argument(
         "--priority", type=int, help="record priority (required for MX records)"

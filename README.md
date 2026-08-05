@@ -133,6 +133,9 @@ Default model is `gemma-4-e4b`. Override with `--model <name>`.
 |---|---|
 | `cloudflare-dns` | Inspect or idempotently create a Cloudflare DNS record through the v4 API. Reads `CLOUDFLARE_API_TOKEN` (or `CF_API_TOKEN`); the token needs `Zone:Read` and `DNS:Edit` for the target zone. Legacy keys are supported with `CLOUDFLARE_API_KEY` and `CLOUDFLARE_EMAIL`. |
 
+New records use Cloudflare's automatic TTL by default. Pass `--ttl` to enforce
+a specific TTL on either a new or matching existing record.
+
 Example — ensure an apex TXT value exists without replacing other apex TXT records:
 
 ```bash
