@@ -131,7 +131,7 @@ Default model is `gemma-4-e4b`. Override with `--model <name>`.
 
 | Script | Description |
 |---|---|
-| `cloudflare-dns` | Inspect or idempotently create a Cloudflare DNS record through the v4 API. Reads `CLOUDFLARE_API_TOKEN` (or `CF_API_TOKEN`); the token needs `Zone:Read` and `DNS:Edit` for the target zone. Legacy keys are supported with `CLOUDFLARE_API_KEY` and `CLOUDFLARE_EMAIL`. |
+| `cloudflare-dns` | Inspect or idempotently ensure a Cloudflare DNS record through the v4 API. Reads `CLOUDFLARE_API_TOKEN` (or `CF_API_TOKEN`); the token needs `Zone:Read` and `DNS:Edit` for the target zone. Legacy keys are supported with `CLOUDFLARE_API_KEY`/`CF_API_KEY` and `CLOUDFLARE_EMAIL`/`CF_API_EMAIL`. |
 
 New records use Cloudflare's automatic TTL by default. Pass `--ttl` to enforce
 a specific TTL on either a new or matching existing record.

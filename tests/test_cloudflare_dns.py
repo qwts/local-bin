@@ -2,9 +2,11 @@ import contextlib
 import importlib.machinery
 import importlib.util
 import io
+import os
 import pathlib
 import types
 import unittest
+from unittest import mock
 
 
 SCRIPT = pathlib.Path(__file__).parents[1] / "dns" / "cloudflare-dns"
@@ -219,6 +221,24 @@ class MatchingRecordsTests(unittest.TestCase):
         self.assertEqual(len(records), 101)
         self.assertEqual(records[-1], final_record)
         self.assertEqual(client.pages, [1, 2])
+
+
+class AuthHeaderTests(unittest.TestCase):
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_missing_credentials_message_lists_every_alias(self):
+        with self.assertRaises(cloudflare_dns.CloudflareError) as caught:
+            cloudflare_dns.auth_headers()
+
+        message = str(caught.exception)
+        for name in (
+            "CLOUDFLARE_API_TOKEN",
+            "CF_API_TOKEN",
+            "CLOUDFLARE_API_KEY",
+            "CF_API_KEY",
+            "CLOUDFLARE_EMAIL",
+            "CF_API_EMAIL",
+        ):
+            self.assertIn(name, message)
 
 
 if __name__ == "__main__":

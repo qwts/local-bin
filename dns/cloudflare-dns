@@ -97,8 +97,9 @@ def auth_headers():
             "API-key authentication also requires CLOUDFLARE_EMAIL or CF_API_EMAIL"
         )
     raise CloudflareError(
-        "Set CLOUDFLARE_API_TOKEN to a token with Zone:Read and DNS:Edit, or set "
-        "both CLOUDFLARE_API_KEY and CLOUDFLARE_EMAIL for legacy authentication"
+        "Set CLOUDFLARE_API_TOKEN or CF_API_TOKEN to a token with Zone:Read and "
+        "DNS:Edit, or set CLOUDFLARE_API_KEY or CF_API_KEY together with "
+        "CLOUDFLARE_EMAIL or CF_API_EMAIL for legacy authentication"
     )
 
 
@@ -257,7 +258,7 @@ def build_parser():
     get_parser.set_defaults(handler=command_get)
 
     ensure_parser = subparsers.add_parser(
-        "ensure", help="create a record only when the exact value is absent"
+        "ensure", help="create a missing record or update requested settings"
     )
     add_record_arguments(ensure_parser, content=True)
     ensure_parser.add_argument(
@@ -280,7 +281,9 @@ def build_parser():
         help="explicitly enable or disable Cloudflare proxying",
     )
     ensure_parser.add_argument(
-        "--dry-run", action="store_true", help="show the change without creating it"
+        "--dry-run",
+        action="store_true",
+        help="show the change without creating or updating a record",
     )
     ensure_parser.set_defaults(handler=command_ensure)
     return parser
