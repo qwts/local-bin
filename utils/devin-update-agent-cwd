@@ -33,3 +33,29 @@ for db in "${dbs[@]}"; do
         echo "no refs to $OLD_PATH in: $db"
     fi
 done
+
+# Also update plain JSON workspace/global files where VS Code/Windsurf keeps
+# the open folder, recent folders, and profile associations.
+OLD_FILE='file:///Users/chris/Code/home-bin'
+NEW_FILE='file:///Users/chris/Code/local-bin'
+OLD_TILDE='~/Code/home-bin'
+NEW_TILDE='~/Code/local-bin'
+
+jsons=(
+    "$HOME/Library/Application Support/Devin/User/globalStorage/storage.json"
+    "$HOME/Library/Application Support/Windsurf/User/globalStorage/storage.json"
+)
+jsons+=("$HOME/Library/Application Support/Devin/User/workspaceStorage"/*/workspace.json)
+jsons+=("$HOME/Library/Application Support/Windsurf/User/workspaceStorage"/*/workspace.json)
+
+for f in "${jsons[@]}"; do
+    [[ -e "$f" ]] || continue
+
+    if grep -qF "$OLD_PATH" "$f" || grep -qF "$OLD_FILE" "$f" || grep -qF "$OLD_TILDE" "$f"; then
+        cp "$f" "$f.bak"
+        perl -pi -e "s|\Q$OLD_FILE\E|$NEW_FILE|g; s|\Q$OLD_PATH\E|$NEW_PATH|g; s|\Q$OLD_TILDE\E|$NEW_TILDE|g" "$f"
+        echo "updated: $f"
+    else
+        echo "no refs in: $f"
+    fi
+done
