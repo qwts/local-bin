@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install home-bin commands into ~/.local/bin via symlinks.
+# Install local-bin commands into ~/.local/bin via symlinks.
 #
 # Safe to re-run on a fresh clone or an existing machine. After running,
 # commands are reachable on PATH via ~/.local/bin only (no ~/.bin entries).
@@ -11,8 +11,8 @@ source "$REPO_ROOT/lib/install.sh"
 
 LOCAL_BIN="${HOME}/.local/bin"
 CATEGORIES=(images rename files media utils dns)
-MANIFEST="$(home_bin_config_dir)/linked-commands"
-RUN_SHIM="$LOCAL_BIN/home-bin-run"
+MANIFEST="$(local_bin_config_dir)/linked-commands"
+RUN_SHIM="$LOCAL_BIN/local-bin-run"
 
 # If the repo lives on an external volume, verify the mount is present so a
 # missing volume is a clear message instead of a dangling-symlink failure.
@@ -38,20 +38,20 @@ check_repo_mounted() {
 write_run_shim() {
     cat >"$RUN_SHIM" <<'SHIM'
 #!/usr/bin/env bash
-# home-bin-run <command> [args...] — exec a home-bin command, but first
+# local-bin-run <command> [args...] — exec a local-bin command, but first
 # verify the repo (which may live on an external volume) is mounted.
 set -euo pipefail
 
 cmd="${1:-}"
 if [[ -z "$cmd" ]]; then
-    echo "Usage: home-bin-run <command> [args...]" >&2
+    echo "Usage: local-bin-run <command> [args...]" >&2
     exit 2
 fi
 shift
 
 target="${HOME}/.local/bin/$cmd"
 if [[ ! -L "$target" && ! -e "$target" ]]; then
-    echo "Error: home-bin command not linked in ~/.local/bin: $cmd" >&2
+    echo "Error: local-bin command not linked in ~/.local/bin: $cmd" >&2
     exit 1
 fi
 

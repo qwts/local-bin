@@ -1,4 +1,4 @@
-# home-bin
+# local-bin
 
 Personal `~/.bin` scripts for image-pipeline work, file renaming, rsync helpers, DNS management, and miscellaneous automation.
 
@@ -13,7 +13,7 @@ Scripts live in category directories inside this repo. The [`install`](install) 
 | `utils/` | Small standalone utilities (epoch conversion) |
 | `dns/` | DNS provider automation |
 
-> Fresh-Mac bootstrap (Homebrew, zsh dotfiles, GitHub CLI/SSH identity, fleet `authorized_keys`, Proton Pass, Devin) lives in a separate repo: [`qwts/managed-machine`](https://github.com/qwts/managed-machine). It clones home-bin at a pinned ref and runs `install` for you.
+> Fresh-Mac bootstrap (Homebrew, zsh dotfiles, GitHub CLI/SSH identity, fleet `authorized_keys`, Proton Pass, Devin) lives in a separate repo: [`qwts/managed-machine`](https://github.com/qwts/managed-machine). It clones local-bin at a pinned ref and runs `install` for you.
 
 ---
 
@@ -22,7 +22,7 @@ Scripts live in category directories inside this repo. The [`install`](install) 
 Clone anywhere you like; the conventional location is `~/.bin`:
 
 ```bash
-git clone git@github.com:qwts/home-bin.git ~/.bin
+git clone git@github.com:qwts/local-bin.git ~/.bin
 ~/.bin/install
 ```
 
@@ -30,18 +30,18 @@ git clone git@github.com:qwts/home-bin.git ~/.bin
 
 1. Creates `~/.local/bin` if missing.
 2. Symlinks every executable under `images/`, `rename/`, `files/`, `media/`, `utils/`, and `dns/` into `~/.local/bin` (skipping library modules like `trash_util.py`).
-3. Prunes stale managed links whose target still points into this repo but whose command was renamed or removed (tracked via `~/.config/home-bin/linked-commands`).
+3. Prunes stale managed links whose target still points into this repo but whose command was renamed or removed (tracked via `~/.config/local-bin/linked-commands`).
 4. Ensures a managed block in `~/.zshrc` exports `~/.local/bin` on `PATH` (rewrites the block in place; never touches lines outside the markers, and prints a note if `~/.bin` still appears in `~/.zshrc` outside the block).
-5. Writes a `home-bin-run` shim into `~/.local/bin`.
+5. Writes a `local-bin-run` shim into `~/.local/bin`.
 
 Open a new shell afterwards (or `export PATH="${HOME}/.local/bin:${PATH}"`) so the new links resolve.
 
 ### External volumes
 
-If you keep the repo on an external drive (e.g. `/Volumes/added_storage/home-bin`) to save root-disk space, `install` verifies the volume is mounted before linking and exits with a clear message if it is not. At run time, invoke commands through the shim so a missing mount tells you instead of failing with a dangling-symlink error:
+If you keep the repo on an external drive (e.g. `/Volumes/added_storage/local-bin`) to save root-disk space, `install` verifies the volume is mounted before linking and exits with a clear message if it is not. At run time, invoke commands through the shim so a missing mount tells you instead of failing with a dangling-symlink error:
 
 ```bash
-home-bin-run rsync-move /src /dst
+local-bin-run rsync-move /src /dst
 ```
 
 The shim resolves the symlink, checks the target exists, and prints `Mount the external drive and try again.` when the repo's volume is not mounted.

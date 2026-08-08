@@ -38,7 +38,7 @@ class CloudflareClient:
         self.api_base = api_base.rstrip("/")
         self.headers = {
             "Content-Type": "application/json",
-            "User-Agent": "home-bin-cloudflare-dns/1",
+            "User-Agent": "local-bin-cloudflare-dns/1",
             **auth_headers,
         }
 
