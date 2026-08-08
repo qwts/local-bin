@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Update Devin/Windsurf state DBs after the repo rename:
+#   /Users/chris/Code/home-bin -> /Users/chris/Code/local-bin
+set -euo pipefail
+
+OLD_PATH='/Users/chris/Code/home-bin'
+NEW_PATH='/Users/chris/Code/local-bin'
+
+# State DBs that may contain the old workspace/sessions paths.
+dbs=(
+    "$HOME/Library/Application Support/Devin/User/globalStorage/state.vscdb"
+    "$HOME/Library/Application Support/Windsurf/User/globalStorage/state.vscdb"
+)
+
+# Also cover any workspace storage DBs.
+dbs+=("$HOME/Library/Application Support/Devin/User/workspaceStorage"/*/state.vscdb)
+dbs+=("$HOME/Library/Application Support/Windsurf/User/workspaceStorage"/*/state.vscdb)
+
+for db in "${dbs[@]}"; do
+    [[ -e "$db" ]] || continue
+
+    if ! sqlite3 "$db" "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ItemTable';" | grep -q 1; then
+        echo "skipping (no ItemTable): $db"
+        continue
+    fi
+
+    count=$(sqlite3 "$db" "SELECT COUNT(*) FROM ItemTable WHERE value LIKE '%$OLD_PATH%';")
+    if [[ "$count" -gt 0 ]]; then
+        cp "$db" "$db.bak"
+        sqlite3 "$db" "UPDATE ItemTable SET value = REPLACE(value, '$OLD_PATH', '$NEW_PATH') WHERE value LIKE '%$OLD_PATH%';"
+        echo "updated $count row(s) in: $db"
+    else
+        echo "no refs to $OLD_PATH in: $db"
+    fi
+done
