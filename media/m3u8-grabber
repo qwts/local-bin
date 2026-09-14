@@ -38,7 +38,7 @@ import uuid
 from datetime import datetime
 from tkinter import (
     Tk, StringVar, BooleanVar, PhotoImage, filedialog, BOTH, END, NORMAL,
-    DISABLED,
+    DISABLED, TclError,
 )
 
 THUMB_W = 320
@@ -595,35 +595,87 @@ class GrabberApp:
         mid.pack(fill=BOTH, expand=True, padx=8, pady=4)
         self.canvas = Canvas(
             mid, highlightthickness=0, bg=PANEL_BG,
-            width=480, height=240, takefocus=True, yscrollincrement=24
+            width=480, height=240, takefocus=True
         )
+        self.scrollbar = ttk.Scrollbar(
+            mid, orient="vertical", command=self.canvas.yview
+        )
+        self.canvas.configure(yscrollcommand=self.scrollbar.set)
         self.gallery = Frame(self.canvas, bg=PANEL_BG)
-        self.gallery.bind(
-            "<Configure>",
-            lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")),
-        )
+
+        def _gallery_configured(_event=None):
+            bbox = self.canvas.bbox("all")
+            if bbox:
+                self.canvas.configure(scrollregion=bbox)
+
+        self.gallery.bind("<Configure>", _gallery_configured)
         self.gallery_id = self.canvas.create_window((0, 0), window=self.gallery, anchor="nw")
 
         def _canvas_resized(event):
             self.canvas.itemconfig(self.gallery_id, width=event.width)
+            _gallery_configured()
             if self.tile_view_var.get():
                 self.root.after_idle(self._layout_gallery)
         self.canvas.bind("<Configure>", _canvas_resized)
         self.canvas.pack(side="left", fill=BOTH, expand=True)
+        self.scrollbar.pack(side="right", fill="y")
+
+        def _over_native_scroll(widget):
+            if widget is None:
+                return False
+            log = getattr(self, "log_text", None)
+            if log is not None:
+                try:
+                    if str(widget).startswith(str(log)):
+                        return True
+                except Exception:
+                    pass
+            try:
+                return widget.winfo_class() in ("Text", "Scrollbar", "TScrollbar")
+            except Exception:
+                return False
 
         def _wheel(e):
             try:
-                delta = e.delta
+                if _over_native_scroll(getattr(e, "widget", None)):
+                    return
+                delta = getattr(e, "delta", 0)
                 if not delta:
                     return
-                steps = max(1, min(5, abs(int(delta / 120)) or 1))
+                if abs(delta) >= 120:
+                    steps = max(1, min(5, abs(int(delta) // 120)))
+                else:
+                    steps = 1
                 self.canvas.yview_scroll(-steps if delta > 0 else steps, "units")
+            except Exception:
+                pass
+            return "break"
+
+        def _touchpad_scroll(e):
+            try:
+                if _over_native_scroll(getattr(e, "widget", None)):
+                    return
+                _dx, delta_y = self.root.tk.call(
+                    "tk::PreciseScrollDeltas", e.delta)
+                if not delta_y:
+                    return
+                first, last = self.canvas.yview()
+                if last - first >= 1.0:
+                    return
+                region = str(self.canvas.cget("scrollregion")).split()
+                height = (float(region[3]) - float(region[1])
+                          if len(region) == 4 else 0.0)
+                if height <= 0:
+                    return
+                self.canvas.yview_moveto(first - delta_y / height)
             except Exception:
                 pass
             return "break"
 
         def _button_wheel(direction):
             def scroll(_event):
+                if _over_native_scroll(getattr(_event, "widget", None)):
+                    return
                 self.canvas.yview_scroll(direction, "units")
                 return "break"
             return scroll
@@ -649,6 +701,10 @@ class GrabberApp:
             return "break"
 
         self.canvas.bind_all("<MouseWheel>", _wheel)
+        try:
+            self.canvas.bind_all("<TouchpadScroll>", _touchpad_scroll)
+        except TclError:
+            pass
         self.canvas.bind_all("<Button-4>", _button_wheel(-1))
         self.canvas.bind_all("<Button-5>", _button_wheel(1))
         for sequence in ("<Up>", "<Down>", "<Prior>", "<Next>", "<Home>", "<End>"):
@@ -708,7 +764,12 @@ class GrabberApp:
         self._update_gallery_count()
 
     def _layout_gallery(self):
-        """Reflow existing gallery cards between list and tile layouts."""
+        """Reflow existing gallery cards between list and tile layouts.
+
+        Rows are always grid-managed inside the gallery (list mode is a
+        single grid column). Mixing pack/grid here used to raise TclError
+        and collapse the canvas scrollregion.
+        """
         live_items = []
         for item in self.gallery_items:
             row = item["row"]
@@ -718,6 +779,8 @@ class GrabberApp:
             except Exception:
                 continue
             live_items.append(item)
+            # Forget both managers once to migrate legacy packed rows;
+            # rows are re-added with grid below.
             row.pack_forget()
             row.grid_forget()
             item["thumbnail"].pack_forget()
@@ -775,7 +838,7 @@ class GrabberApp:
                 if item.get("list_image") is not None:
                     item["image_label"].configure(image=item["list_image"])
                 item["tile_status_label"].place_forget()
-                row.pack(fill="x", pady=3, padx=2)
+                row.grid(row=index, column=0, sticky="ew", padx=2, pady=3)
                 thumbnail.pack(side="left", padx=(4, 6), pady=4)
                 content.pack(side="left", fill="x", expand=True, padx=6, pady=8)
                 text_label.configure(wraplength=270)
