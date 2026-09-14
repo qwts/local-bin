@@ -38,7 +38,7 @@ import uuid
 from datetime import datetime
 from tkinter import (
     Tk, StringVar, BooleanVar, PhotoImage, filedialog, BOTH, END, NORMAL,
-    DISABLED,
+    DISABLED, TclError,
 )
 
 THUMB_W = 320
@@ -620,7 +620,7 @@ class GrabberApp:
         self.canvas.pack(side="left", fill=BOTH, expand=True)
         self.scrollbar.pack(side="right", fill="y")
 
-        def _over_log(widget):
+        def _over_native_scroll(widget):
             if widget is None:
                 return False
             log = getattr(self, "log_text", None)
@@ -631,13 +631,13 @@ class GrabberApp:
                 except Exception:
                     pass
             try:
-                return widget.winfo_class() == "Text"
+                return widget.winfo_class() in ("Text", "Scrollbar", "TScrollbar")
             except Exception:
                 return False
 
         def _wheel(e):
             try:
-                if _over_log(getattr(e, "widget", None)):
+                if _over_native_scroll(getattr(e, "widget", None)):
                     return
                 delta = getattr(e, "delta", 0)
                 if not delta:
@@ -653,7 +653,7 @@ class GrabberApp:
 
         def _touchpad_scroll(e):
             try:
-                if _over_log(getattr(e, "widget", None)):
+                if _over_native_scroll(getattr(e, "widget", None)):
                     return
                 _dx, delta_y = self.root.tk.call(
                     "tk::PreciseScrollDeltas", e.delta)
@@ -674,7 +674,7 @@ class GrabberApp:
 
         def _button_wheel(direction):
             def scroll(_event):
-                if _over_log(getattr(_event, "widget", None)):
+                if _over_native_scroll(getattr(_event, "widget", None)):
                     return
                 self.canvas.yview_scroll(direction, "units")
                 return "break"
@@ -701,7 +701,10 @@ class GrabberApp:
             return "break"
 
         self.canvas.bind_all("<MouseWheel>", _wheel)
-        self.canvas.bind_all("<TouchpadScroll>", _touchpad_scroll)
+        try:
+            self.canvas.bind_all("<TouchpadScroll>", _touchpad_scroll)
+        except TclError:
+            pass
         self.canvas.bind_all("<Button-4>", _button_wheel(-1))
         self.canvas.bind_all("<Button-5>", _button_wheel(1))
         for sequence in ("<Up>", "<Down>", "<Prior>", "<Next>", "<Home>", "<End>"):

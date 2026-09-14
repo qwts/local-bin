@@ -61,7 +61,8 @@ class ScrollWiringTests(unittest.TestCase):
 
     def test_wheel_does_not_hijack_log_or_crash_without_delta(self):
         src = inspect.getsource(m3u8_grabber.GrabberApp._build_ui)
-        self.assertIn("_over_log", src)
+        self.assertIn("_over_native_scroll", src)
+        self.assertIn('"TScrollbar"', src)
         self.assertIn('getattr(e, "delta"', src)
         self.assertNotIn("delta = e.delta", src)
 
