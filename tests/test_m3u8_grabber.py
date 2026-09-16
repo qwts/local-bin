@@ -94,5 +94,34 @@ class LayoutToggleTests(unittest.TestCase):
         self.assertIn("ew", kwargs.get("sticky", ""))
 
 
+class PageIdentityTests(unittest.TestCase):
+    def test_youtube_video_ids_distinguish_pages(self):
+        a = m3u8_grabber.page_identity_key(
+            "https://www.youtube.com/watch?v=6D__H_DO2Xk")
+        b = m3u8_grabber.page_identity_key(
+            "https://www.youtube.com/watch?v=ujs0_cpAnaw")
+        self.assertNotEqual(a, b)
+
+    def test_tracking_params_do_not_fork_identity(self):
+        a = m3u8_grabber.page_identity_key(
+            "https://www.youtube.com/watch?v=abc123&t=59s")
+        b = m3u8_grabber.page_identity_key(
+            "https://www.youtube.com/watch?v=abc123&list=PLxyz")
+        self.assertEqual(a, b)
+
+    def test_viewkey_still_distinguishes_pages(self):
+        a = m3u8_grabber.page_identity_key(
+            "https://example.com/view_video.php?viewkey=aa")
+        b = m3u8_grabber.page_identity_key(
+            "https://example.com/view_video.php?viewkey=bb")
+        self.assertNotEqual(a, b)
+
+
+class ListRowHeightTests(unittest.TestCase):
+    def test_list_rows_capped_at_thumbnail_height(self):
+        src = inspect.getsource(m3u8_grabber.GrabberApp._layout_gallery)
+        self.assertIn("height=LIST_THUMB_H", src)
+
+
 if __name__ == "__main__":
     unittest.main()
