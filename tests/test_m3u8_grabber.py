@@ -94,5 +94,63 @@ class LayoutToggleTests(unittest.TestCase):
         self.assertIn("ew", kwargs.get("sticky", ""))
 
 
+class PageIdentityTests(unittest.TestCase):
+    def test_youtube_video_ids_distinguish_pages(self):
+        a = m3u8_grabber.page_identity_key(
+            "https://www.youtube.com/watch?v=6D__H_DO2Xk")
+        b = m3u8_grabber.page_identity_key(
+            "https://www.youtube.com/watch?v=ujs0_cpAnaw")
+        self.assertNotEqual(a, b)
+
+    def test_tracking_params_do_not_fork_identity(self):
+        a = m3u8_grabber.page_identity_key(
+            "https://www.youtube.com/watch?v=abc123&t=59s")
+        b = m3u8_grabber.page_identity_key(
+            "https://www.youtube.com/watch?v=abc123&list=PLxyz")
+        self.assertEqual(a, b)
+
+    def test_viewkey_still_distinguishes_pages(self):
+        a = m3u8_grabber.page_identity_key(
+            "https://example.com/view_video.php?viewkey=aa")
+        b = m3u8_grabber.page_identity_key(
+            "https://example.com/view_video.php?viewkey=bb")
+        self.assertNotEqual(a, b)
+
+
+class ListRowHeightTests(unittest.TestCase):
+    def test_list_rows_capped_at_thumbnail_height(self):
+        tile_view = [False]
+        app = make_app(tile_view)
+        items = [make_item([])]
+        app.gallery_items = items
+
+        app._layout_gallery()  # list mode
+
+        row = items[0]["row"]
+        row.pack_propagate.assert_called_with(False)
+        row.configure.assert_any_call(
+            width=0, height=m3u8_grabber.LIST_THUMB_H + 12
+        )
+
+    def test_tile_rows_are_not_capped_at_thumbnail_height(self):
+        tile_view = [True]
+        app = make_app(tile_view)
+        items = [make_item([])]
+        app.gallery_items = items
+
+        app._layout_gallery()  # tile mode
+
+        capped = mock.call(width=0, height=m3u8_grabber.LIST_THUMB_H + 12)
+        self.assertNotIn(capped, items[0]["row"].configure.call_args_list)
+
+    def test_status_line_reserved_before_description(self):
+        # With the row height capped, pack order decides what gets clipped:
+        # the status must claim its bottom slot before the description packs.
+        src = inspect.getsource(m3u8_grabber.GrabberApp.add_gallery_button)
+        status_pack = src.index('status_label.pack(side="bottom"')
+        description_pack = src.index("description_label.pack(")
+        self.assertLess(status_pack, description_pack)
+
+
 if __name__ == "__main__":
     unittest.main()

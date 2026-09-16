@@ -138,21 +138,26 @@ def output_stem_for(page_url, title, video_id=""):
     return base
 
 
+IDENTITY_QUERY_KEYS = frozenset(
+    {"v", "id", "vid", "video", "videoid", "viewkey"}
+)
+
+
 def page_identity_key(url):
-    """Identify a page independently of fragments; keep viewkey distinctions."""
+    """Identify a page independently of fragments and tracking params."""
     parsed = urllib.parse.urlparse(url)
     path = urllib.parse.unquote(parsed.path or "/")
     path = re.sub(r"/+", "/", path).rstrip("/") or "/"
     identity = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{path.lower()}"
-    viewkeys = [
+    keys = sorted(
         (key.lower(), value)
         for key, value in urllib.parse.parse_qsl(
             parsed.query, keep_blank_values=True
         )
-        if key.lower() == "viewkey"
-    ]
-    if viewkeys:
-        identity += "?" + urllib.parse.urlencode(viewkeys)
+        if key.lower() in IDENTITY_QUERY_KEYS
+    )
+    if keys:
+        identity += "?" + urllib.parse.urlencode(keys)
     return identity
 
 
@@ -833,7 +838,8 @@ class GrabberApp:
                          sticky="n", padx=0, pady=0)
                 thumbnail.pack(anchor="center")
             else:
-                row.pack_propagate(True)
+                row.pack_propagate(False)
+                row.configure(width=0, height=LIST_THUMB_H + 12)
                 thumbnail.configure(width=LIST_THUMB_W, height=LIST_THUMB_H)
                 if item.get("list_image") is not None:
                     item["image_label"].configure(image=item["list_image"])
@@ -898,22 +904,26 @@ class GrabberApp:
             bg=PANEL_BG, fg="#7aa2d6", font=("Helvetica", 9), wraplength=270,
         )
         url_label.pack(fill="x", pady=(3, 0))
+        # List rows are capped at the thumbnail height, so the packer hands
+        # out space in pack order: reserve the status line at the bottom
+        # before the description so a long, wrapped description is what
+        # gets clipped, never the per-row status.
+        row_status = StringVar(value="")
+        status_label = Label(
+            content, textvariable=row_status, anchor="w", justify="left",
+            bg=PANEL_BG, fg="#9aa0a6", font=("Helvetica", 10)
+        )
+        status_label.pack(side="bottom", fill="x", pady=(3, 0))
         description = (
             target.get("description", "") if isinstance(target, dict) else ""
         )
         description_label = None
         if description:
             description_label = Label(
-                content, text=description, anchor="w", justify="left",
+                content, text=description, anchor="nw", justify="left",
                 bg=PANEL_BG, fg="#b7b7b7", font=("Helvetica", 9), wraplength=270,
             )
             description_label.pack(fill="x", pady=(3, 0))
-        row_status = StringVar(value="")
-        status_label = Label(
-            content, textvariable=row_status, anchor="w", justify="left",
-            bg=PANEL_BG, fg="#9aa0a6", font=("Helvetica", 10)
-        )
-        status_label.pack(fill="x", pady=(3, 0))
         tile_status_label = Label(
             thumbnail, textvariable=row_status, anchor="w", justify="left",
             bg="#111111", fg="#ffffff", font=("Helvetica", 9, "bold"),
