@@ -904,6 +904,16 @@ class GrabberApp:
             bg=PANEL_BG, fg="#7aa2d6", font=("Helvetica", 9), wraplength=270,
         )
         url_label.pack(fill="x", pady=(3, 0))
+        # List rows are capped at the thumbnail height, so the packer hands
+        # out space in pack order: reserve the status line at the bottom
+        # before the description so a long, wrapped description is what
+        # gets clipped, never the per-row status.
+        row_status = StringVar(value="")
+        status_label = Label(
+            content, textvariable=row_status, anchor="w", justify="left",
+            bg=PANEL_BG, fg="#9aa0a6", font=("Helvetica", 10)
+        )
+        status_label.pack(side="bottom", fill="x", pady=(3, 0))
         description = (
             target.get("description", "") if isinstance(target, dict) else ""
         )
@@ -914,12 +924,6 @@ class GrabberApp:
                 bg=PANEL_BG, fg="#b7b7b7", font=("Helvetica", 9), wraplength=270,
             )
             description_label.pack(fill="x", pady=(3, 0))
-        row_status = StringVar(value="")
-        status_label = Label(
-            content, textvariable=row_status, anchor="w", justify="left",
-            bg=PANEL_BG, fg="#9aa0a6", font=("Helvetica", 10)
-        )
-        status_label.pack(fill="x", pady=(3, 0))
         tile_status_label = Label(
             thumbnail, textvariable=row_status, anchor="w", justify="left",
             bg="#111111", fg="#ffffff", font=("Helvetica", 9, "bold"),
