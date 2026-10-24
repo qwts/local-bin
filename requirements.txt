@@ -2,7 +2,7 @@ certifi==2026.5.20
 charset-normalizer==3.4.7
 idna==3.17
 numpy==2.5.0
-pillow==12.3.0
+pillow==13.0.0
 pillow_heif==1.4.0
 rawpy==0.27.0
 requests==2.34.2
