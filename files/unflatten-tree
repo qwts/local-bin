@@ -31,8 +31,9 @@ for file in **/*."${EXTENSION}"(.); do
 
   # Last part = original filename (without extension)
   original_name="${parts[-1]}"
-  # All previous parts = directory levels
-  dir_levels=("${parts[1,-2]}")
+  # All previous parts = directory levels. Quoted array expansion in zsh
+  # joins with spaces, so the (@) flag is required to keep them separate.
+  dir_levels=("${(@)parts[1,-2]}")
 
   # Build target directory path
   target_dir="$RESTORE_DIR"
