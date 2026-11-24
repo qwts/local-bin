@@ -19,6 +19,28 @@ if [[ ! -d "$SRC" ]]; then
     exit 1
 fi
 
+# Resolve a path to an absolute, symlink-free path even when its tail does not
+# exist yet, by walking up to the nearest existing ancestor.
+resolve_path() {
+    local path="$1" suffix=""
+    while [[ ! -d "$path" ]]; do
+        suffix="/$(basename "$path")$suffix"
+        path="$(dirname "$path")"
+    done
+    printf '%s%s\n' "$(cd "$path" && pwd -P)" "$suffix"
+}
+
+# Refuse a destination inside the source: find streams the source tree while
+# rsync writes into it, so files the transfer creates would be moved again.
+src_real="$(resolve_path "$SRC")"
+dst_real="$(resolve_path "$DST")"
+case "$dst_real/" in
+    "$src_real/"*)
+        echo "Error: destination '$DST' is inside source '$SRC'" >&2
+        exit 1
+        ;;
+esac
+
 for arg in "${@:3}"; do
     if [[ "$arg" == "--dry-run" || "$arg" == "-n" ]]; then
         DRY_RUN="yes"
