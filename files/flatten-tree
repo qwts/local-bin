@@ -44,10 +44,11 @@ for file in **/*(.); do
     new_name="${filename}"   # file was already in root
   fi
 
-  # Handle potential duplicates
+  # Handle potential duplicates, ignoring the file's own name: a file already
+  # at the root flattens to itself and must not get a _1 suffix for nothing.
   counter=1
   final_name="$new_name"
-  while [[ -e "$final_name" ]]; do
+  while [[ "$final_name" != "$file" && -e "$final_name" ]]; do
     base="${final_name:r}"
     ext="${final_name:e}"
     final_name="${base}_${counter}.${ext}"
@@ -57,7 +58,7 @@ for file in **/*(.); do
   echo "→ $file"
   echo "   → $final_name"
 
-  if [[ "$DRY_RUN" != "dry" ]]; then
+  if [[ "$DRY_RUN" != "dry" && "$final_name" != "$file" ]]; then
     mv "$file" "./$final_name"
     ((moved++))
   fi
