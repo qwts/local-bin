@@ -34,6 +34,8 @@ git clone git@github.com:qwts/local-bin.git ~/.bin
 4. Ensures a managed block in `~/.zshrc` exports `~/.local/bin` on `PATH` (rewrites the block in place; never touches lines outside the markers, and prints a note if `~/.bin` still appears in `~/.zshrc` outside the block).
 5. Writes a `local-bin-run` shim into `~/.local/bin`.
 
+It also reports any `~/.local/bin` symlink whose target no longer exists (for example a command an older formula provided); pass `--prune-dangling` to remove them.
+
 Open a new shell afterwards (or `export PATH="${HOME}/.local/bin:${PATH}"`) so the new links resolve.
 
 ### External volumes
