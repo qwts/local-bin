@@ -29,6 +29,20 @@ status=$?
 set -e
 [[ $status -ne 0 ]] || fail "dst-equal-src exit status was 0"
 
+# --- ".." in a not-yet-created destination cannot hide it inside the source --
+set +e
+"$ROOT/files/rsync-move" "$TEST_DIR/src" "$TEST_DIR/new/../src/sub" >/dev/null 2>&1
+status=$?
+set -e
+[[ $status -ne 0 ]] || fail "dot-segment destination was accepted"
+[[ ! -e "$TEST_DIR/new" ]] || fail "destination directories were created anyway"
+[[ -d "$TEST_DIR/src/a" ]] || fail "source tree was modified anyway"
+
+# --- "/" is a valid destination, not the working directory -------------------
+mkdir -p "$TEST_DIR/empty"
+( cd "$TEST_DIR/empty" && "$ROOT/files/rsync-move" "$TEST_DIR/empty" "/" >/dev/null 2>&1 ) \
+  || fail "root destination was refused"
+
 # --- a sibling destination still moves the file ------------------------------
 "$ROOT/files/rsync-move" "$TEST_DIR/src" "$TEST_DIR/out" >/dev/null 2>&1
 [[ -f "$TEST_DIR/out/a/one.txt" ]] || fail "file not transferred"
