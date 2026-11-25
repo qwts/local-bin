@@ -95,8 +95,9 @@ touch "$MANIFEST"
 
 # Collect desired "name<TAB>target" pairs into a temp file.
 desired_file="$(mktemp)"
+# A RETURN trap never fires at script scope; EXIT is what actually cleans up.
 # shellcheck disable=SC2064
-trap 'rm -f "$desired_file"' RETURN
+trap 'rm -f "$desired_file"' EXIT
 
 while IFS= read -r -d '' path; do
     name="$(basename "$path")"
