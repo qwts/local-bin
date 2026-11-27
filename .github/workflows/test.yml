@@ -21,6 +21,8 @@ jobs:
           python3 -m pip install -r requirements.txt
       - name: Python tests
         run: python3 -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Install zsh
+        run: sudo apt-get update && sudo apt-get install -y zsh
       - name: Shell tests
         run: |
           for t in tests/*.test.sh; do
