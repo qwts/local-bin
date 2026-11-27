@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "tag": "v0.2.2",
+  "workflows": [
+    {"path": ".github/workflows/test.yml", "jobs": ["test"]}
+  ]
+}
