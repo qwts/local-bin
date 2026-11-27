@@ -106,9 +106,9 @@ class LocalBin < Formula
     end
 
     venv = virtualenv_create(libexec/"venv", "python3.14")
-    system venv.root/"bin/pip", "install", "--no-input", "--no-index",
-           "--disable-pip-version-check", "--find-links", wheels,
-           "--requirement", libexec/"requirements.txt"
+    # virtualenv_create does not install pip into the venv, so install through
+    # the base interpreter's pip (pip_install passes --python to the venv).
+    venv.pip_install Dir[wheels/"*.whl"]
 
     # Every Python command must run inside the venv: some shebangs are a
     # hardcoded ~/.bin/.lm-sort-images-venv path, the rest are
