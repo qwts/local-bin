@@ -106,9 +106,9 @@ class LocalBin < Formula
     end
 
     venv = virtualenv_create(libexec/"venv", "python3.14")
-    system venv/"bin/pip", "install", "--no-input", "--no-index",
-           "--disable-pip-version-check", "--find-links", wheels,
-           "--requirement", libexec/"requirements.txt"
+    # virtualenv_create does not install pip into the venv, so install through
+    # the base interpreter's pip (pip_install passes --python to the venv).
+    venv.pip_install Dir[wheels/"*.whl"]
 
     # Every Python command must run inside the venv: some shebangs are a
     # hardcoded ~/.bin/.lm-sort-images-venv path, the rest are
@@ -120,7 +120,7 @@ class LocalBin < Formula
       next if SKIP.include?(path.basename.to_s)
 
       shebang = path.open(&:gets).to_s
-      inreplace path, shebang, "#!#{venv}/bin/python3\n" if shebang.match?(/python/)
+      inreplace path, shebang, "#!#{venv.root}/bin/python3\n" if shebang.match?(/python/)
 
       next unless path.executable?
 
