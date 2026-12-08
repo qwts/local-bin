@@ -78,6 +78,39 @@ grep -q 'find ' <<<"$out" || fail "guest-snippet missing find"
 grep -q 'ln -sfn' <<<"$out" || fail "guest-snippet missing ln -sfn"
 [ ! -e "$FAKE_CFG" ] || fail "guest-snippet mutated config dir"
 
+# 2b. Execute guest-snippet: links new/symlinked targets, skips real directories (no nested link)
+GUEST_HOME="$TEST_DIR/guest-home"
+GUEST_APPS="$TEST_DIR/guest-apps"
+GUEST_SHARED="$TEST_DIR/guest-shared"
+mkdir -p "$GUEST_HOME/.existing-real" "$GUEST_APPS/Existing.app" \
+    "$GUEST_SHARED/dot_.fresh" "$GUEST_SHARED/dot_.relink" "$GUEST_SHARED/dot_.existing-real" \
+    "$GUEST_SHARED/app_Fresh.app" "$GUEST_SHARED/app_Existing.app"
+ln -s "$TEST_DIR/old-target" "$GUEST_HOME/.relink"
+
+snippet_file="$TEST_DIR/guest-snippet.sh"
+printf '%s\n' "$out" >"$snippet_file"
+snippet_err="$TEST_DIR/guest-snippet.err"
+HOME="$GUEST_HOME" TART_SHARED_DIR="$GUEST_SHARED" TART_GUEST_APPS_DIR="$GUEST_APPS" \
+    bash "$snippet_file" 2>"$snippet_err"
+
+[ -L "$GUEST_HOME/.fresh" ] || fail "guest-snippet did not link new dotdir"
+[ "$(readlink "$GUEST_HOME/.fresh")" = "$GUEST_SHARED/dot_.fresh" ] || fail "guest-snippet wrong target for .fresh"
+[ -L "$GUEST_HOME/.relink" ] || fail "guest-snippet did not preserve symlink for .relink"
+[ "$(readlink "$GUEST_HOME/.relink")" = "$GUEST_SHARED/dot_.relink" ] || fail "guest-snippet did not update .relink"
+[ ! -L "$GUEST_HOME/.existing-real" ] || fail "guest-snippet clobbered real dotdir"
+[ ! -e "$GUEST_HOME/.existing-real/dot_.existing-real" ] || fail "guest-snippet created nested symlink inside real dotdir"
+[ -L "$GUEST_APPS/Fresh.app" ] || fail "guest-snippet did not link new app"
+[ ! -L "$GUEST_APPS/Existing.app" ] || fail "guest-snippet clobbered real app bundle"
+[ ! -e "$GUEST_APPS/Existing.app/app_Existing.app" ] || fail "guest-snippet created nested symlink inside real app bundle"
+grep -q 'skipping .*/\.existing-real' "$snippet_err" || fail "guest-snippet did not warn on real dotdir conflict"
+grep -q 'skipping .*/Existing\.app' "$snippet_err" || fail "guest-snippet did not warn on real app conflict"
+
+if command -v zsh >/dev/null 2>&1; then
+    HOME="$GUEST_HOME" TART_SHARED_DIR="$GUEST_SHARED" TART_GUEST_APPS_DIR="$GUEST_APPS" \
+        zsh "$snippet_file" 2>/dev/null
+    [ ! -e "$GUEST_HOME/.existing-real/dot_.existing-real" ] || fail "guest-snippet (zsh) created nested symlink"
+fi
+
 # 3. config-init creates template files idempotently and refuses symlinks
 run_th config-init >/dev/null
 [ -f "$FAKE_CFG/dotdirs" ] || fail "config-init did not create dotdirs"

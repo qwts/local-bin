@@ -332,17 +332,25 @@ cmd_guest_snippet() {
     cat <<'EOF'
 # Add to ~/.zprofile inside the macOS Tart VM so mounted host dotfolders
 # (and any read-only mounted apps) auto-link on every login (zsh & bash safe).
-_tart_shared="/Volumes/My Shared Files"
+_tart_shared="${TART_SHARED_DIR:-/Volumes/My Shared Files}"
+_tart_apps="${TART_GUEST_APPS_DIR:-/Applications}"
 if [ -d "$_tart_shared" ]; then
   while IFS= read -r -d '' _p; do
     _base="${_p##*/}"
+    _dst=""
     case "$_base" in
-      dot_*) ln -sfn "$_p" "$HOME/${_base#dot_}" ;;
-      app_*) ln -sfn "$_p" "/Applications/${_base#app_}" ;;
+      dot_*) _dst="$HOME/${_base#dot_}" ;;
+      app_*) _dst="$_tart_apps/${_base#app_}" ;;
+      *) continue ;;
     esac
+    if [ -L "$_dst" ] || [ ! -e "$_dst" ]; then
+      ln -sfn "$_p" "$_dst"
+    else
+      echo "tart-harness: skipping $_dst (exists and is not a symlink; move or remove it to link $_p)" >&2
+    fi
   done < <(find "$_tart_shared" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
 fi
-unset _tart_shared _p _base
+unset _tart_shared _tart_apps _p _base _dst
 EOF
 }
 
