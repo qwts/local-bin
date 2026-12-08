@@ -143,17 +143,17 @@ Example — ensure an apex TXT value exists without replacing other apex TXT rec
 ```bash
 export CLOUDFLARE_API_TOKEN='...'
 cloudflare-dns ensure \
-  --zone qwts.org \
+  --zone example.com \
   --type TXT \
   --name @ \
-  --content 'sl-verification=qmoexzeilvxtqzjcbfrfdfcwnibybc'
+  --content 'sl-verification=example-token'
 ```
 
 MX and URI records require an explicit priority:
 
 ```bash
 cloudflare-dns ensure \
-  --zone qwts.org \
+  --zone example.com \
   --type MX \
   --name @ \
   --priority 10 \
@@ -164,7 +164,7 @@ For CNAMEs that must stay DNS-only, explicitly disable Cloudflare proxying:
 
 ```bash
 cloudflare-dns ensure \
-  --zone qwts.org \
+  --zone example.com \
   --type CNAME \
   --name 'dkim._domainkey' \
   --proxied false \

@@ -110,10 +110,9 @@ class LocalBin < Formula
     # the base interpreter's pip (pip_install passes --python to the venv).
     venv.pip_install Dir[wheels/"*.whl"]
 
-    # Every Python command must run inside the venv: some shebangs are a
-    # hardcoded ~/.bin/.lm-sort-images-venv path, the rest are
-    # `#!/usr/bin/env python3`, which would resolve to whatever brew python
-    # happens to be on PATH without Pillow installed.
+    # Every Python command must run inside the venv: scripts use
+    # `#!/usr/bin/env python3`, which would otherwise resolve to whatever brew
+    # python happens to be on PATH without Pillow installed.
     Dir[*COMMAND_DIRS.map { |dir| libexec/"#{dir}/*" }].sort.each do |entry|
       path = Pathname(entry)
       next unless path.file?

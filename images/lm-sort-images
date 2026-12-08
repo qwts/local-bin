@@ -1,4 +1,4 @@
-#!/Users/chris/.bin/.lm-sort-images-venv/bin/python3
+#!/usr/bin/env python3
 """
 Classify and sort images in a photo library using an LM Studio vision model.
 
