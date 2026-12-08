@@ -1,4 +1,4 @@
-#!/Users/chris/.bin/.lm-sort-images-venv/bin/python3
+#!/usr/bin/env python3
 """
 Filter likely junk images (blank placeholders, tracking pixels, tiny thumbnails,
 corrupt files) out of a directory tree by relocating them into a review folder.
