@@ -270,12 +270,19 @@ rc=$?
 set -e
 [ "$rc" -ne 0 ] || fail "run accepted --disk inside workdir"
 
-# Duplicate --disk (even RW + RO) is refused
+# Duplicate --disk (even RW + RO, or hard link to same backing file) is refused
 set +e
 run_th run --no-config --no-work --disk "$DISK_DIR/zcode.img" --disk "$DISK_DIR/zcode.img:ro" --dry-run >/dev/null 2>&1
 rc=$?
 set -e
 [ "$rc" -ne 0 ] || fail "run accepted duplicate --disk"
+
+ln "$DISK_DIR/zcode.img" "$DISK_DIR/zcode-hardlink.img"
+set +e
+run_th run --no-config --no-work --disk "$DISK_DIR/zcode.img" --disk "$DISK_DIR/zcode-hardlink.img" --dry-run >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" -ne 0 ] || fail "run accepted hard-linked duplicate --disk"
 
 # 8. run options: --work-ro, --no-softnet (warns), --clipboard, --audio, multiple --disk exec
 rm -f "$TART_LOG"

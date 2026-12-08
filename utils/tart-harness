@@ -982,9 +982,12 @@ cmd_run() {
         resolved_disk="$disk_parent/$disk_base"
         check_no_colon_or_newline "disk path" "$resolved_disk"
         validate_disk_path "$resolved_disk" "$resolved_home" "$resolved_work"
-        if array_contains "$resolved_disk" ${seen_disks[@]+"${seen_disks[@]}"}; then
-            die "duplicate --disk image: $resolved_disk"
-        fi
+        local prev_disk
+        for prev_disk in ${seen_disks[@]+"${seen_disks[@]}"}; do
+            if [ "$resolved_disk" = "$prev_disk" ] || [ "$resolved_disk" -ef "$prev_disk" ]; then
+                die "duplicate --disk image: $resolved_disk (same backing file as $prev_disk)"
+            fi
+        done
         seen_disks+=("$resolved_disk")
         if [ "$disk_ro" -eq 1 ]; then
             tart_args+=(--disk="${resolved_disk}:ro")
