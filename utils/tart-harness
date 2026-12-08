@@ -35,7 +35,7 @@ are mounted selectively.
 
 Commands:
   init [options]               Clone a macOS base image and set VM resources
-  run [options] [workdir]      Boot the VM with network/clipboard isolation
+  run [options] [workdir]      Boot the VM with network isolation
   disk-create <path> [options] Create a sparse raw .img file for --disk
   config-init                  Create template dotdirs/apps/disks config files
   guest-snippet                Print ~/.zprofile snippet for inside the guest VM
@@ -60,7 +60,8 @@ Run options:
   --no-work          Do not mount a working directory
   --work-ro          Mount working directory read-only
   --no-softnet       Disable --net-softnet network isolation
-  --clipboard        Enable host/guest clipboard sharing (disabled by default)
+  --no-clipboard     Disable host/guest clipboard sharing (enabled by default)
+  --clipboard        Enable host/guest clipboard sharing (default)
   --audio            Enable VM audio (disabled by default)
   --ephemeral        Clone VM for this session and delete clone on exit
   --dry-run          Print the tart command without executing
@@ -775,7 +776,7 @@ cmd_run() {
     local mount_work=1
     local work_ro=0
     local use_softnet=1
-    local allow_clipboard=0
+    local allow_clipboard=1
     local allow_audio=0
     local ephemeral=0
     local dry_run=0
@@ -806,6 +807,8 @@ cmd_run() {
                 work_ro=1; shift ;;
             --no-softnet)
                 use_softnet=0; shift ;;
+            --no-clipboard)
+                allow_clipboard=0; shift ;;
             --clipboard)
                 allow_clipboard=1; shift ;;
             --audio)

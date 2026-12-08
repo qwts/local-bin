@@ -233,7 +233,9 @@ rm -f "$TART_LOG"
 err_file="$TEST_DIR/run.err"
 out="$(run_th run --dot .kimi --disk "$DISK_DIR/zcode.img" --disk "$DISK_DIR/qwen.img" "$FAKE_WORK" --dry-run 2>"$err_file")"
 grep -q -- '--net-softnet' <<<"$out" || fail "run missing --net-softnet: $out"
-grep -q -- '--no-clipboard' <<<"$out" || fail "run missing --no-clipboard: $out"
+if grep -q -- '--no-clipboard' <<<"$out"; then
+    fail "run should enable clipboard by default: $out"
+fi
 grep -q -- '--no-audio' <<<"$out" || fail "run missing --no-audio: $out"
 grep -q -- "--dir=work:" <<<"$out" || fail "run missing work dir: $out"
 grep -q -- "--dir=dot_.qwen:" <<<"$out" || fail "run missing config dotdir: $out"
@@ -284,15 +286,15 @@ rc=$?
 set -e
 [ "$rc" -ne 0 ] || fail "run accepted hard-linked duplicate --disk"
 
-# 8. run options: --work-ro, --no-softnet (warns), --clipboard, --audio, multiple --disk exec
+# 8. run options: --work-ro, --no-softnet (warns), --no-clipboard, --audio, multiple --disk exec
 rm -f "$TART_LOG"
 err_file="$TEST_DIR/opts.err"
-run_th run --no-config --work-ro --no-softnet --clipboard --audio \
+run_th run --no-config --work-ro --no-softnet --no-clipboard --audio \
     --disk "$DISK_DIR/go-tools.img:ro" --disk "$DISK_DIR/zcode.img" "$FAKE_WORK" 2>"$err_file"
 grep -q 'warning: --no-softnet' "$err_file" || fail "--no-softnet did not warn"
 resolved_work="$(cd "$FAKE_WORK" && pwd -P)"
 resolved_disk_dir="$(cd "$DISK_DIR" && pwd -P)"
-grep -qx "CMD|run|base|--dir=work:${resolved_work}:ro|--disk=${resolved_disk_dir}/go-tools.img:ro|--disk=${resolved_disk_dir}/zcode.img" "$TART_LOG" \
+grep -qx "CMD|run|base|--no-clipboard|--dir=work:${resolved_work}:ro|--disk=${resolved_disk_dir}/go-tools.img:ro|--disk=${resolved_disk_dir}/zcode.img" "$TART_LOG" \
     || fail "exec path args wrong: $(cat "$TART_LOG")"
 
 # 9. run refuses sensitive dotdirs (case-insensitive) and symlinks
@@ -361,7 +363,7 @@ line2="$(sed -n '2p' "$TART_LOG")"
 line3="$(sed -n '3p' "$TART_LOG")"
 line4="$(sed -n '4p' "$TART_LOG")"
 printf '%s\n' "$line1" | grep -Eq '^CMD\|clone\|base\|base-ephemeral-[0-9]+$' || fail "ephemeral step 1 wrong: $line1"
-printf '%s\n' "$line2" | grep -Eq '^CMD\|run\|base-ephemeral-[0-9]+\|--net-softnet\|--no-clipboard\|--no-audio$' || fail "ephemeral step 2 wrong: $line2"
+printf '%s\n' "$line2" | grep -Eq '^CMD\|run\|base-ephemeral-[0-9]+\|--net-softnet\|--no-audio$' || fail "ephemeral step 2 wrong: $line2"
 printf '%s\n' "$line3" | grep -Eq '^CMD\|stop\|base-ephemeral-[0-9]+$' || fail "ephemeral step 3 wrong: $line3"
 printf '%s\n' "$line4" | grep -Eq '^CMD\|delete\|base-ephemeral-[0-9]+$' || fail "ephemeral step 4 wrong: $line4"
 
