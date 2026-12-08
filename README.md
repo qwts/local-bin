@@ -10,7 +10,7 @@ Scripts live in category directories inside this repo. The [`install`](install) 
 | `rename/` | Rename media by UUID, date, or SHA-256 |
 | `files/` | Directory-tree flatten/unflatten; verified rsync-move |
 | `media/` | Ollama vision CLI; m3u8/video grabber GUI; SDR→HDR, Apple TV encode, A/V merge |
-| `utils/` | Small standalone utilities (epoch conversion) |
+| `utils/` | Small standalone utilities (epoch conversion, Tart VM harness wrapper) |
 | `dns/` | DNS provider automation |
 
 > Fresh-Mac bootstrap (Homebrew, zsh dotfiles, GitHub CLI/SSH identity, fleet `authorized_keys`, Proton Pass, Devin) lives in a separate repo: [`qwts/managed-machine`](https://github.com/qwts/managed-machine). It clones local-bin at a pinned ref and runs `install` for you.
@@ -126,6 +126,7 @@ Default model is `gemma-4-e4b`. Override with `--model <name>`.
 | Script | Description |
 |---|---|
 | `epoch-to-iso` | Convert a Unix epoch timestamp to ISO 8601 (UTC). Use `-d`/`--day` to print the weekday name instead. |
+| `tart-harness` | Manage a persistent, hardened macOS Tart VM for untrusted AI harnesses (`init`, `run`, `config-init`, `guest-snippet`, `audit-host-daemons`). Uses `--net-softnet`, `--no-clipboard`, `--no-audio`, selective host dotfolder mounts, and refuses sensitive dotdirs (`.ssh`, `.aws`, `.config`, etc.) or mounting `/` / `$HOME` as `work`. |
 
 ---
 

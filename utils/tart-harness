@@ -1,0 +1,761 @@
+#!/usr/bin/env bash
+# tart-harness — Manage a persistent, hardened macOS Tart VM for untrusted AI
+# harnesses (GUI or CLI), keeping privileged daemons inside the VM while
+# selectively mounting only allowlisted host dotfolders and the active repo.
+set -euo pipefail
+
+TART_BIN="${TART_BIN:-tart}"
+DEFAULT_VM="${TART_HARNESS_VM:-cn-vm}"
+DEFAULT_IMAGE="${TART_HARNESS_IMAGE:-ghcr.io/cirruslabs/macos-sequoia-base:latest}"
+DEFAULT_CPU="${TART_HARNESS_CPU:-4}"
+DEFAULT_MEMORY="${TART_HARNESS_MEMORY:-8192}"
+DEFAULT_DISPLAY="${TART_HARNESS_DISPLAY:-1440x900}"
+CONFIG_DIR="${TART_HARNESS_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/tart-harness}"
+APPS_DIR="${TART_HARNESS_APPS_DIR:-/Applications}"
+_EPHEMERAL_VM=""
+
+cleanup_ephemeral() {
+    if [ -n "$_EPHEMERAL_VM" ]; then
+        local vm_to_clean="$_EPHEMERAL_VM"
+        _EPHEMERAL_VM=""
+        "$TART_BIN" stop "$vm_to_clean" >/dev/null 2>&1 || true
+        "$TART_BIN" delete "$vm_to_clean" >/dev/null 2>&1 || true
+    fi
+}
+
+usage() {
+    cat <<'EOF'
+usage: tart-harness <command> [options]
+
+Manage a persistent, hardened macOS Tart VM for untrusted AI harnesses.
+Privileged daemons and GUI apps stay inside the VM; allowlisted host dotfolders
+and the active working directory are mounted selectively via VirtioFS.
+
+Commands:
+  init [options]               Clone a macOS base image and set VM resources
+  run [options] [workdir]      Boot the VM with network/clipboard isolation
+  config-init                  Create template dotdirs/apps config files
+  guest-snippet                Print ~/.zprofile snippet for inside the guest VM
+  audit-host-daemons [--match RE]
+                               List host LaunchAgents/LaunchDaemons (read-only)
+
+Init options:
+  --vm NAME          VM name (default: $TART_HARNESS_VM or cn-vm)
+  --image REF        OCI image ref (default: ghcr.io/cirruslabs/macos-sequoia-base:latest)
+  --cpu N            CPU cores (default: 4)
+  --memory MB        Memory in MB (default: 8192)
+  --display WxH      Display resolution (default: 1440x900)
+  --force            Delete and recreate VM if it already exists
+  --dry-run          Print commands without executing
+
+Run options:
+  --vm NAME          VM name (default: $TART_HARNESS_VM or cn-vm)
+  --dot NAME         Mount $HOME/<NAME> (repeatable; e.g. --dot .qwen)
+  --app NAME.app     Mount /Applications/<NAME.app> read-only (repeatable)
+  --no-config        Ignore ~/.config/tart-harness/{dotdirs,apps}
+  --no-work          Do not mount a working directory
+  --work-ro          Mount working directory read-only
+  --no-softnet       Disable --net-softnet network isolation
+  --clipboard        Enable host/guest clipboard sharing (disabled by default)
+  --audio            Enable VM audio (disabled by default)
+  --ephemeral        Clone VM for this session and delete clone on exit
+  --dry-run          Print the tart command without executing
+EOF
+}
+
+die() {
+    echo "tart-harness: error: $*" >&2
+    exit 1
+}
+
+warn() {
+    echo "tart-harness: warning: $*" >&2
+}
+
+reject_newlines() {
+    local label="$1" val="$2"
+    case "$val" in
+        *$'\n'*|*$'\r'*)
+            die "$label cannot contain newlines"
+            ;;
+    esac
+}
+
+validate_vm_name() {
+    local name="$1"
+    reject_newlines "VM name" "$name"
+    if ! printf '%s\n' "$name" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*$'; then
+        die "invalid VM name: '$name' (expected [A-Za-z0-9][A-Za-z0-9._-]*)"
+    fi
+}
+
+validate_positive_int() {
+    local label="$1" val="$2"
+    reject_newlines "$label" "$val"
+    if ! printf '%s\n' "$val" | grep -Eq '^[1-9][0-9]*$'; then
+        die "invalid $label: '$val' (expected positive integer)"
+    fi
+}
+
+validate_display() {
+    local val="$1"
+    reject_newlines "display" "$val"
+    if ! printf '%s\n' "$val" | grep -Eq '^[1-9][0-9]*x[1-9][0-9]*$'; then
+        die "invalid display: '$val' (expected WxH, e.g. 1440x900)"
+    fi
+}
+
+validate_image_ref() {
+    local ref="$1"
+    reject_newlines "image ref" "$ref"
+    case "$ref" in
+        ""|-*)
+            die "invalid image ref: '$ref'"
+            ;;
+    esac
+    if printf '%s\n' "$ref" | grep -Eq '[[:space:]]'; then
+        die "invalid image ref (contains whitespace): '$ref'"
+    fi
+}
+
+check_no_colon_or_newline() {
+    local label="$1" val="$2"
+    reject_newlines "$label" "$val"
+    case "$val" in
+        *:*)
+            die "$label cannot contain ':': $val"
+            ;;
+    esac
+}
+
+to_lower() {
+    printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+is_sensitive_dotdir() {
+    local lower
+    lower="$(to_lower "$1")"
+    case "$lower" in
+        .ssh|.gnupg|.aws|.azure|.oci|.kube|.docker|.config|.local|.cache|\
+        .trash|.password-store|.pgpass|.vault-token|.gitconfig|.git-credentials|\
+        .netrc|.npmrc|.pypirc|.lesshst|.bash_profile|.zshrc|.zshenv|.zprofile|\
+        .profile|.claude|.codex|.cursor|.gemini|.gh|.orbstack|.tart|.*_history)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+validate_dotdir_name() {
+    local name="$1"
+    reject_newlines "dotdir name" "$name"
+    if [ "$name" = "." ] || [ "$name" = ".." ]; then
+        die "invalid dotdir name: '$name'"
+    fi
+    if ! printf '%s\n' "$name" | grep -Eq '^\.[A-Za-z0-9._-]+$'; then
+        die "invalid dotdir name: '$name' (must be a single dot-prefixed basename)"
+    fi
+    if is_sensitive_dotdir "$name"; then
+        die "refusing to mount sensitive host dotdir/file: '$name'"
+    fi
+}
+
+validate_app_name() {
+    local name="$1"
+    reject_newlines "app name" "$name"
+    case "$name" in
+        */*|*:*|*..*)
+            die "invalid app name: '$name'"
+            ;;
+    esac
+    if ! printf '%s\n' "$name" | grep -Eq '^[A-Za-z0-9 ._+-]+\.app$'; then
+        die "invalid app name: '$name' (expected <Name>.app)"
+    fi
+}
+
+resolve_dir_physical() {
+    local target="$1"
+    ( unset CDPATH && cd -- "$target" && pwd -P )
+}
+
+validate_workdir_path() {
+    local resolved_work="$1" resolved_home="$2"
+    local work_lower home_lower
+    work_lower="$(to_lower "$resolved_work")"
+    home_lower="$(to_lower "$resolved_home")"
+
+    # Refuse filesystem root, $HOME, and any ancestor of $HOME (e.g. /Users).
+    if [ "$resolved_work" = "/" ] || [ "$work_lower" = "$home_lower" ]; then
+        die "refusing to mount '$resolved_work' as workdir; pass a specific project directory or --no-work"
+    fi
+    case "$home_lower" in
+        "$work_lower"/*)
+            die "refusing to mount ancestor of HOME ('$resolved_work') as workdir"
+            ;;
+    esac
+
+    # Refuse top-level system directories (including macOS /private/* targets).
+    case "$work_lower" in
+        /etc|/etc/*|/var|/var/*|/private|/private/etc|/private/etc/*|\
+        /private/var|/private/var/*|/system|/system/*|/library|/library/*|\
+        /applications|/volumes|/users|/home|/root)
+            die "refusing to mount system directory '$resolved_work' as workdir"
+            ;;
+    esac
+
+    # Refuse sensitive dotdirs (or anything inside them) under $HOME.
+    case "$work_lower" in
+        "$home_lower"/.*)
+            local rel="${resolved_work#"$resolved_home"/}"
+            local first_seg="${rel%%/*}"
+            if is_sensitive_dotdir "$first_seg"; then
+                die "refusing to mount sensitive path under HOME: '$resolved_work'"
+            fi
+            ;;
+    esac
+}
+
+print_cmd() {
+    local first=1 arg
+    for arg in "$@"; do
+        if [ "$first" -eq 1 ]; then
+            first=0
+        else
+            printf ' '
+        fi
+        printf '%q' "$arg"
+    done
+    printf '\n'
+}
+
+require_tart() {
+    if ! command -v "$TART_BIN" >/dev/null 2>&1; then
+        die "'$TART_BIN' not found in PATH. Install with: brew install openai/tools/tart openai/tools/softnet"
+    fi
+}
+
+array_contains() {
+    local needle="$1"
+    shift
+    local item
+    for item in "$@"; do
+        if [ "$item" = "$needle" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+read_list_file() {
+    local file="$1"
+    [ -f "$file" ] || return 0
+    local line
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="$(printf '%s' "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+        case "$line" in
+            ""|\#*) continue ;;
+        esac
+        printf '%s\n' "$line"
+    done < "$file"
+}
+
+cmd_config_init() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -h|--help) usage; exit 0 ;;
+            *) die "unknown argument for config-init: $1" ;;
+        esac
+    done
+
+    if [ -L "$CONFIG_DIR" ]; then
+        die "refusing to use symlinked config dir: $CONFIG_DIR"
+    fi
+    mkdir -p "$CONFIG_DIR"
+    chmod 700 "$CONFIG_DIR"
+
+    local dotdirs_file="$CONFIG_DIR/dotdirs"
+    local apps_file="$CONFIG_DIR/apps"
+
+    if [ -L "$dotdirs_file" ]; then
+        die "refusing to write through symlink: $dotdirs_file"
+    fi
+    if [ ! -e "$dotdirs_file" ]; then
+        ( set -C; cat >"$dotdirs_file" <<'EOF'
+# Host dotfolders under $HOME to mount into the Tart VM (one per line).
+# Mounted as /Volumes/My Shared Files/dot_<name> and symlinked into $HOME by guest-snippet.
+# Sensitive host dirs (.ssh, .aws, .gnupg, .config, etc.) are blocked automatically.
+#
+# Examples:
+# .qwen
+# .kimi
+# .trae
+# .qoder
+EOF
+        )
+        chmod 600 "$dotdirs_file"
+        echo "created $dotdirs_file"
+    else
+        echo "exists  $dotdirs_file (unchanged)"
+    fi
+
+    if [ -L "$apps_file" ]; then
+        die "refusing to write through symlink: $apps_file"
+    fi
+    if [ ! -e "$apps_file" ]; then
+        ( set -C; cat >"$apps_file" <<'EOF'
+# Optional host /Applications/*.app bundles to mount read-only into the Tart VM (one per line).
+# Usually better to install GUI apps directly inside the persistent VM so their daemons
+# and Keychain tokens stay isolated from the host.
+#
+# Examples:
+# Trae.app
+# Qoder.app
+EOF
+        )
+        chmod 600 "$apps_file"
+        echo "created $apps_file"
+    else
+        echo "exists  $apps_file (unchanged)"
+    fi
+}
+
+cmd_guest_snippet() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -h|--help) usage; exit 0 ;;
+            *) die "unknown argument for guest-snippet: $1" ;;
+        esac
+    done
+
+    cat <<'EOF'
+# Add to ~/.zprofile inside the macOS Tart VM so mounted host dotfolders
+# (and any read-only mounted apps) auto-link on every login (zsh & bash safe).
+_tart_shared="${TART_SHARED_DIR:-/Volumes/My Shared Files}"
+_tart_apps="${TART_GUEST_APPS_DIR:-/Applications}"
+if [ -d "$_tart_shared" ]; then
+  while IFS= read -r -d '' _p; do
+    _base="${_p##*/}"
+    _dst=""
+    case "$_base" in
+      dot_*) _dst="$HOME/${_base#dot_}" ;;
+      app_*) _dst="$_tart_apps/${_base#app_}" ;;
+      *) continue ;;
+    esac
+    if [ -L "$_dst" ] || [ ! -e "$_dst" ]; then
+      ln -sfn "$_p" "$_dst"
+    else
+      echo "tart-harness: skipping $_dst (exists and is not a symlink; move or remove it to link $_p)" >&2
+    fi
+  done < <(find "$_tart_shared" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+fi
+unset _tart_shared _tart_apps _p _base _dst
+EOF
+}
+
+cmd_audit_host_daemons() {
+    local match_re=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --match)
+                [ $# -ge 2 ] || die "--match requires a pattern"
+                match_re="$2"
+                reject_newlines "match regex" "$match_re"
+                shift 2
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            *)
+                die "unknown argument for audit-host-daemons: $1"
+                ;;
+        esac
+    done
+
+    # Validate regex upfront so invalid patterns fail closed instead of reporting 0 matches.
+    if [ -n "$match_re" ]; then
+        local grep_rc=0
+        if printf '' | grep -Eiq -e "$match_re" >/dev/null 2>&1; then
+            grep_rc=0
+        else
+            grep_rc=$?
+        fi
+        if [ "$grep_rc" -ge 2 ]; then
+            die "invalid --match regex: '$match_re'"
+        fi
+    fi
+
+    local dirs_spec="${TART_HARNESS_LAUNCH_DIRS:-$HOME/Library/LaunchAgents:/Library/LaunchAgents:/Library/LaunchDaemons}"
+    local dirs=()
+    local rest="$dirs_spec" part
+    while [ -n "$rest" ]; do
+        case "$rest" in
+            *:*)
+                part="${rest%%:*}"
+                rest="${rest#*:}"
+                ;;
+            *)
+                part="$rest"
+                rest=""
+                ;;
+        esac
+        [ -n "$part" ] && dirs+=("$part")
+    done
+
+    local d entry found=0
+    for d in ${dirs[@]+"${dirs[@]}"}; do
+        [ -d "$d" ] || continue
+        echo "== $d =="
+        while IFS= read -r -d '' entry; do
+            local base="${entry##*/}"
+            if [ -n "$match_re" ]; then
+                local mrc=0
+                if printf '%s\n' "$base" | grep -Eiq -e "$match_re"; then
+                    mrc=0
+                else
+                    mrc=$?
+                fi
+                if [ "$mrc" -ge 2 ]; then
+                    die "invalid --match regex: '$match_re'"
+                fi
+                if [ "$mrc" -ne 0 ]; then
+                    continue
+                fi
+            fi
+            printf '  %s\n' "$entry"
+            found=$((found + 1))
+        done < <(find "$d" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+    done
+
+    echo ""
+    echo "Matched $found item(s) (read-only audit; nothing was modified)."
+    echo "To unload an unwanted agent/daemon on the host:"
+    echo "  User agent:    launchctl bootout gui/\$(id -u) <plist>"
+    echo "  System daemon: sudo launchctl bootout system <plist>"
+}
+
+cmd_init() {
+    local vm="$DEFAULT_VM"
+    local image="$DEFAULT_IMAGE"
+    local cpu="$DEFAULT_CPU"
+    local memory="$DEFAULT_MEMORY"
+    local display="$DEFAULT_DISPLAY"
+    local force=0
+    local dry_run=0
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --vm)
+                [ $# -ge 2 ] || die "--vm requires a value"
+                vm="$2"; shift 2 ;;
+            --image)
+                [ $# -ge 2 ] || die "--image requires a value"
+                image="$2"; shift 2 ;;
+            --cpu)
+                [ $# -ge 2 ] || die "--cpu requires a value"
+                cpu="$2"; shift 2 ;;
+            --memory)
+                [ $# -ge 2 ] || die "--memory requires a value"
+                memory="$2"; shift 2 ;;
+            --display)
+                [ $# -ge 2 ] || die "--display requires a value"
+                display="$2"; shift 2 ;;
+            --force)
+                force=1; shift ;;
+            --dry-run)
+                dry_run=1; shift ;;
+            -h|--help)
+                usage; exit 0 ;;
+            *)
+                die "unknown argument for init: $1" ;;
+        esac
+    done
+
+    validate_vm_name "$vm"
+    validate_image_ref "$image"
+    validate_positive_int "cpu" "$cpu"
+    validate_positive_int "memory" "$memory"
+    validate_display "$display"
+
+    if [ "$dry_run" -eq 1 ]; then
+        if [ "$force" -eq 1 ]; then
+            print_cmd "$TART_BIN" delete "$vm"
+        fi
+        print_cmd "$TART_BIN" clone "$image" "$vm"
+        print_cmd "$TART_BIN" set "$vm" --cpu "$cpu" --memory "$memory" --display "$display"
+        return 0
+    fi
+
+    require_tart
+
+    local existing_vms
+    existing_vms="$("$TART_BIN" list -q)"
+    local vm_exists=0
+    local line
+    while IFS= read -r line; do
+        if [ "$line" = "$vm" ]; then
+            vm_exists=1
+            break
+        fi
+    done <<EOF
+$existing_vms
+EOF
+
+    if [ "$vm_exists" -eq 1 ]; then
+        if [ "$force" -eq 1 ]; then
+            "$TART_BIN" delete "$vm"
+        else
+            die "VM '$vm' already exists (pass --force to recreate)"
+        fi
+    fi
+
+    "$TART_BIN" clone "$image" "$vm"
+    "$TART_BIN" set "$vm" --cpu "$cpu" --memory "$memory" --display "$display"
+
+    cat <<EOF
+Initialized Tart VM '$vm' from $image (${cpu} CPU, ${memory} MB RAM, ${display}).
+
+Next steps:
+  1. Create config templates:  tart-harness config-init
+  2. Boot VM once to install/log into GUI apps:
+       tart-harness run --vm $vm --no-work
+  3. Inside the VM, add the symlink snippet to ~/.zprofile:
+       tart-harness guest-snippet
+EOF
+}
+
+cmd_run() {
+    local vm="$DEFAULT_VM"
+    local use_config=1
+    local mount_work=1
+    local work_ro=0
+    local use_softnet=1
+    local allow_clipboard=0
+    local allow_audio=0
+    local ephemeral=0
+    local dry_run=0
+    local workdir=""
+    local cli_dots=()
+    local cli_apps=()
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --vm)
+                [ $# -ge 2 ] || die "--vm requires a value"
+                vm="$2"; shift 2 ;;
+            --dot)
+                [ $# -ge 2 ] || die "--dot requires a value"
+                cli_dots+=("$2"); shift 2 ;;
+            --app)
+                [ $# -ge 2 ] || die "--app requires a value"
+                cli_apps+=("$2"); shift 2 ;;
+            --no-config)
+                use_config=0; shift ;;
+            --no-work)
+                mount_work=0; shift ;;
+            --work-ro)
+                work_ro=1; shift ;;
+            --no-softnet)
+                use_softnet=0; shift ;;
+            --clipboard)
+                allow_clipboard=1; shift ;;
+            --audio)
+                allow_audio=1; shift ;;
+            --ephemeral)
+                ephemeral=1; shift ;;
+            --dry-run)
+                dry_run=1; shift ;;
+            -h|--help)
+                usage; exit 0 ;;
+            --)
+                shift
+                if [ $# -gt 1 ]; then
+                    die "unexpected extra arguments: $*"
+                fi
+                if [ $# -eq 1 ]; then
+                    workdir="$1"
+                fi
+                break
+                ;;
+            -*)
+                die "unknown argument for run: $1" ;;
+            *)
+                if [ -n "$workdir" ]; then
+                    die "unexpected extra argument: $1"
+                fi
+                workdir="$1"
+                shift
+                ;;
+        esac
+    done
+
+    if [ "$mount_work" -eq 0 ] && [ -n "$workdir" ]; then
+        die "--no-work cannot be combined with a positional workdir: '$workdir'"
+    fi
+
+    validate_vm_name "$vm"
+
+    local dots=()
+    local apps=()
+    local item
+
+    if [ "$use_config" -eq 1 ]; then
+        while IFS= read -r item; do
+            [ -n "$item" ] || continue
+            if ! array_contains "$item" ${dots[@]+"${dots[@]}"}; then
+                dots+=("$item")
+            fi
+        done < <(read_list_file "$CONFIG_DIR/dotdirs")
+
+        while IFS= read -r item; do
+            [ -n "$item" ] || continue
+            if ! array_contains "$item" ${apps[@]+"${apps[@]}"}; then
+                apps+=("$item")
+            fi
+        done < <(read_list_file "$CONFIG_DIR/apps")
+    fi
+
+    for item in ${cli_dots[@]+"${cli_dots[@]}"}; do
+        if ! array_contains "$item" ${dots[@]+"${dots[@]}"}; then
+            dots+=("$item")
+        fi
+    done
+
+    for item in ${cli_apps[@]+"${cli_apps[@]}"}; do
+        if ! array_contains "$item" ${apps[@]+"${apps[@]}"}; then
+            apps+=("$item")
+        fi
+    done
+
+    local tart_args=()
+    if [ "$use_softnet" -eq 1 ]; then
+        tart_args+=(--net-softnet)
+    else
+        warn "--no-softnet enabled: VM can reach host/LAN private networks"
+    fi
+    if [ "$allow_clipboard" -eq 0 ]; then
+        tart_args+=(--no-clipboard)
+    fi
+    if [ "$allow_audio" -eq 0 ]; then
+        tart_args+=(--no-audio)
+    fi
+
+    local resolved_home
+    resolved_home="$(resolve_dir_physical "$HOME")"
+
+    if [ "$mount_work" -eq 1 ]; then
+        if [ -z "$workdir" ]; then
+            workdir="$PWD"
+        fi
+        reject_newlines "workdir" "$workdir"
+        if [ ! -d "$workdir" ]; then
+            die "workdir is not an existing directory: $workdir"
+        fi
+        local resolved_work
+        resolved_work="$(resolve_dir_physical "$workdir")"
+        validate_workdir_path "$resolved_work" "$resolved_home"
+        check_no_colon_or_newline "workdir" "$resolved_work"
+        if [ "$work_ro" -eq 1 ]; then
+            tart_args+=(--dir="work:${resolved_work}:ro")
+        else
+            tart_args+=(--dir="work:${resolved_work}")
+        fi
+    fi
+
+    local d host_path
+    for d in ${dots[@]+"${dots[@]}"}; do
+        validate_dotdir_name "$d"
+        host_path="$resolved_home/$d"
+        check_no_colon_or_newline "dotdir path" "$host_path"
+        if [ -L "$host_path" ]; then
+            die "refusing to mount symlinked host dotdir: $host_path"
+        fi
+        if [ -d "$host_path" ]; then
+            tart_args+=(--dir="dot_${d}:${host_path}")
+        elif [ -e "$host_path" ]; then
+            die "refusing to mount non-directory host dotpath: $host_path"
+        else
+            warn "skipping missing host dotdir: $host_path"
+        fi
+    done
+
+    local app app_path
+    for app in ${apps[@]+"${apps[@]}"}; do
+        validate_app_name "$app"
+        app_path="$APPS_DIR/$app"
+        check_no_colon_or_newline "app path" "$app_path"
+        if [ -L "$app_path" ]; then
+            die "refusing to mount symlinked host app: $app_path"
+        fi
+        if [ -d "$app_path" ]; then
+            tart_args+=(--dir="app_${app}:${app_path}:ro")
+        elif [ -e "$app_path" ]; then
+            die "refusing to mount non-directory host app: $app_path"
+        else
+            warn "skipping missing host app: $app_path"
+        fi
+    done
+
+    local target_vm="$vm"
+    if [ "$ephemeral" -eq 1 ]; then
+        target_vm="${vm}-ephemeral-$$"
+    fi
+
+    if [ "$dry_run" -eq 1 ]; then
+        if [ "$ephemeral" -eq 1 ]; then
+            print_cmd "$TART_BIN" clone "$vm" "$target_vm"
+        fi
+        print_cmd "$TART_BIN" run "$target_vm" ${tart_args[@]+"${tart_args[@]}"}
+        if [ "$ephemeral" -eq 1 ]; then
+            print_cmd "$TART_BIN" stop "$target_vm"
+            print_cmd "$TART_BIN" delete "$target_vm"
+        fi
+        return 0
+    fi
+
+    require_tart
+
+    if [ "$ephemeral" -eq 1 ]; then
+        "$TART_BIN" clone "$vm" "$target_vm"
+        _EPHEMERAL_VM="$target_vm"
+        trap cleanup_ephemeral EXIT INT TERM HUP
+        local run_rc=0
+        if "$TART_BIN" run "$target_vm" ${tart_args[@]+"${tart_args[@]}"}; then
+            run_rc=0
+        else
+            run_rc=$?
+        fi
+        cleanup_ephemeral
+        return "$run_rc"
+    else
+        exec "$TART_BIN" run "$target_vm" ${tart_args[@]+"${tart_args[@]}"}
+    fi
+}
+
+main() {
+    if [ $# -eq 0 ]; then
+        usage >&2
+        exit 2
+    fi
+
+    local cmd="$1"
+    shift
+
+    case "$cmd" in
+        init)                cmd_init "$@" ;;
+        run)                 cmd_run "$@" ;;
+        config-init)         cmd_config_init "$@" ;;
+        guest-snippet)       cmd_guest_snippet "$@" ;;
+        audit-host-daemons)  cmd_audit_host_daemons "$@" ;;
+        -h|--help|help)      usage; exit 0 ;;
+        *)
+            echo "tart-harness: error: unknown command: $cmd" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+}
+
+main "$@"
