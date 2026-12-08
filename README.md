@@ -126,7 +126,7 @@ Default model is `gemma-4-e4b`. Override with `--model <name>`.
 | Script | Description |
 |---|---|
 | `epoch-to-iso` | Convert a Unix epoch timestamp to ISO 8601 (UTC). Use `-d`/`--day` to print the weekday name instead. |
-| `tart-harness` | Manage a persistent or ephemeral, hardened macOS Tart VM for untrusted AI harnesses (`init`, `run`, `disk-create`, `config-init`, `guest-snippet`, `audit-host-daemons`). Uses `--net-softnet`, `--no-clipboard`, `--no-audio`, repeatable `--disk <path[:ro]>` swappable disk images, selective host dotfolder mounts, and refuses sensitive dotdirs (`.ssh`, `.aws`, `.config`, etc.) or mounting `/` / `$HOME` as `work`. |
+| `tart-harness` | Manage a persistent or ephemeral, hardened macOS Tart VM for untrusted AI harnesses (`init`, `run`, `disk-create`, `config-init`, `guest-snippet`, `audit-host-daemons`). Uses `--net-softnet` and `--no-audio` by default (clipboard sharing enabled by default; pass `--no-clipboard` to disable), repeatable `--disk <path[:ro]>` swappable disk images, selective host dotfolder mounts, and refuses sensitive dotdirs (`.ssh`, `.aws`, `.config`, etc.) or mounting `/` / `$HOME` as `work`. |
 
 ---
 
