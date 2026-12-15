@@ -245,5 +245,37 @@ class YtDlpOutputTemplateTests(unittest.TestCase):
         )
 
 
+class DirectMediaAndCollisionTests(unittest.TestCase):
+    def test_html_page_title_skips_direct_media_urls(self):
+        app = m3u8_grabber.GrabberApp.__new__(m3u8_grabber.GrabberApp)
+        with mock.patch.object(m3u8_grabber, "fetch_html") as mocked:
+            self.assertEqual(
+                app._html_page_title("https://cdn.example.net/video.mp4"), "")
+            self.assertEqual(
+                app._html_page_title("https://cdn.example.net/stream.m3u8"), "")
+            mocked.assert_not_called()
+
+    def test_resolve_output_path_disambiguates_collisions(self):
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            first = m3u8_grabber.resolve_output_path(
+                tmpdir, "Same Title", "mp4", "https://example.com/1")
+            self.assertEqual(first, os.path.join(tmpdir, "Same Title.mp4"))
+            with open(first, "wb"):
+                pass
+
+            second = m3u8_grabber.resolve_output_path(
+                tmpdir, "Same Title", "mp4", "https://example.com/2")
+            self.assertIsNotNone(second)
+            self.assertNotEqual(second, first)
+            with open(second, "wb"):
+                pass
+
+            duplicate = m3u8_grabber.resolve_output_path(
+                tmpdir, "Same Title", "mp4", "https://example.com/2")
+            self.assertIsNone(duplicate)
+
+
 if __name__ == "__main__":
     unittest.main()

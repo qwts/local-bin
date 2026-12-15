@@ -139,6 +139,26 @@ def title_file_stem(title, fallback):
     return text or fallback
 
 
+def is_direct_media_url(url):
+    """Return True when the URL path points directly to a media file."""
+    return urllib.parse.urlparse(url).path.lower().endswith((".m3u8", ".mp4"))
+
+
+def resolve_output_path(download_dir, output_stem, output_ext, page_url):
+    """Return a collision-free output path, or None if already downloaded."""
+    base = os.path.join(download_dir, f"{output_stem}.{output_ext}")
+    if not os.path.exists(base):
+        return base
+    digest = hashlib.sha256(page_url.encode("utf-8")).hexdigest()[:8]
+    trimmed = (
+        output_stem.encode("utf-8")[:191]
+        .decode("utf-8", errors="ignore")
+        .rstrip(". ")
+    )
+    hashed = os.path.join(download_dir, f"{trimmed}_{digest}.{output_ext}")
+    return None if os.path.exists(hashed) else hashed
+
+
 def output_stem_for(page_url, title, video_id=""):
     """Build a unique filename stem from title and a short page-URL hash."""
     base = sanitize_title(title) or "video"
@@ -211,7 +231,7 @@ def extract_title(html):
     return t.strip()
 
 
-def fetch_html(url):
+def fetch_html(url, max_bytes=1 << 20):
     """Fetch page HTML as text. Raises on network/HTTP errors."""
     req = urllib.request.Request(
         url,
@@ -223,7 +243,10 @@ def fetch_html(url):
     )
     opener = urllib.request.build_opener()
     with opener.open(req, timeout=HTTP_TIMEOUT) as resp:
-        raw = resp.read()
+        ct = (resp.headers.get_content_type() or "").lower()
+        if ct and not (ct.startswith("text/") or "html" in ct or "xml" in ct):
+            return ""
+        raw = resp.read(max_bytes)
     charset = resp.headers.get_content_charset() or "utf-8"
     try:
         return raw.decode(charset, errors="replace")
@@ -1290,6 +1313,8 @@ class GrabberApp:
         """Return the page's HTML <title>, or "" if it can't be read."""
         if urllib.parse.urlparse(page_url).scheme.lower() not in ("http", "https"):
             return ""
+        if is_direct_media_url(page_url):
+            return ""
         try:
             return extract_title(fetch_html(page_url))
         except Exception as error:
@@ -1316,9 +1341,7 @@ class GrabberApp:
             thumb_urls.insert(0, fallback_thumb)
         # For a direct .m3u8/.mp4 link, yt-dlp's title is just the link's file
         # name, so it doesn't count as a page name.
-        direct_media = urllib.parse.urlparse(page_url).path.lower().endswith(
-            (".m3u8", ".mp4"))
-        yt_title = "" if direct_media else (
+        yt_title = "" if is_direct_media_url(page_url) else (
             metadata.get("title") or metadata.get("fulltitle") or "")
         name_source = page_title or yt_title
         stem = title_file_stem(name_source, str(int(time.time())))
@@ -1543,10 +1566,14 @@ class GrabberApp:
                 self.set_row_status(target, "Invalid download folder.")
                 self.log(f"Bad download folder: {e}")
                 return
-        out_path = os.path.join(self.download_dir, f"{output_stem}.{output_ext}")
-        if os.path.exists(out_path):
+        out_path = resolve_output_path(
+            self.download_dir, output_stem, output_ext, page_url)
+        if not out_path:
             self.set_row_status(target, "Duplicate: file already exists.")
-            self.log(f"Ignoring duplicate file: {out_path}")
+            self.log(
+                f"Ignoring duplicate file: "
+                f"{os.path.join(self.download_dir, f'{output_stem}.{output_ext}')}"
+            )
             return
         self.log(f"Downloading -> {out_path}")
         duration = target.get("duration") if isinstance(target, dict) else None
