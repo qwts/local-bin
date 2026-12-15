@@ -152,5 +152,98 @@ class ListRowHeightTests(unittest.TestCase):
         self.assertLess(status_pack, description_pack)
 
 
+class YtDlpProbeErrorTests(unittest.TestCase):
+    def run_probe(self, **run_kwargs):
+        with mock.patch.object(m3u8_grabber.subprocess, "run", **run_kwargs):
+            return m3u8_grabber.yt_dlp_probe("https://example.com/v")
+
+    def test_success_returns_metadata_and_no_error(self):
+        completed = mock.Mock(returncode=0, stdout='{"title": "T"}', stderr="")
+        data, error = self.run_probe(return_value=completed)
+        self.assertEqual(data, {"title": "T"})
+        self.assertEqual(error, "")
+
+    def test_nonzero_exit_includes_yt_dlp_error_lines(self):
+        stderr = ("[generic] Extracting URL\n"
+                  "WARNING: something minor\n"
+                  "ERROR: Unsupported URL: https://example.com/v\n")
+        completed = mock.Mock(returncode=1, stdout="", stderr=stderr)
+        data, error = self.run_probe(return_value=completed)
+        self.assertIsNone(data)
+        self.assertIn("exit 1", error)
+        self.assertIn("ERROR: Unsupported URL", error)
+        self.assertNotIn("Extracting URL", error)
+
+    def test_timeout_is_reported(self):
+        import subprocess
+        data, error = self.run_probe(
+            side_effect=subprocess.TimeoutExpired(cmd="yt-dlp", timeout=90))
+        self.assertIsNone(data)
+        self.assertIn("timed out", error)
+
+    def test_missing_binary_is_reported(self):
+        data, error = self.run_probe(side_effect=FileNotFoundError("nope"))
+        self.assertIsNone(data)
+        self.assertIn("failed to start", error)
+
+    def test_invalid_json_is_reported(self):
+        completed = mock.Mock(returncode=0, stdout="not json", stderr="")
+        data, error = self.run_probe(return_value=completed)
+        self.assertIsNone(data)
+        self.assertIn("invalid JSON", error)
+
+
+class TitleFileStemTests(unittest.TestCase):
+    def test_keeps_title_and_dots(self):
+        self.assertEqual(m3u8_grabber.title_file_stem("Episode 1.5 Intro", "x"),
+                         "Episode 1.5 Intro")
+
+    def test_replaces_only_illegal_characters(self):
+        self.assertEqual(m3u8_grabber.title_file_stem("A/B: C?", "x"), "A_B_ C_")
+
+    def test_uses_fallback_when_title_empty(self):
+        self.assertEqual(m3u8_grabber.title_file_stem("  ", "fallback"), "fallback")
+
+    def test_truncates_multibyte_titles_within_byte_limit(self):
+        stem = m3u8_grabber.title_file_stem("あ" * 100, "fallback")
+        self.assertLessEqual(len(stem.encode("utf-8")), 200)
+
+    def test_dot_only_title_uses_fallback(self):
+        self.assertEqual(m3u8_grabber.title_file_stem("..", "fallback"), "fallback")
+
+
+class DownloadFilenameTests(unittest.TestCase):
+    def build(self, metadata, page_title=""):
+        return m3u8_grabber.GrabberApp._build_target_from_probe(
+            None, "https://example.com/watch/1", metadata, page_title=page_title)
+
+    def test_page_title_names_the_file_not_the_media_link(self):
+        target = self.build({"title": "x36xhzz"}, page_title="Cool Clip - Site")
+        self.assertEqual(target["output_stem"], "Cool Clip - Site")
+
+    def test_falls_back_to_yt_dlp_title_without_page_title(self):
+        target = self.build({"title": "Video Title"})
+        self.assertEqual(target["output_stem"], "Video Title")
+
+    def test_direct_media_link_does_not_name_file_from_link(self):
+        target = m3u8_grabber.GrabberApp._build_target_from_probe(
+            None, "https://cdn.example.net/x36xhzz/x36xhzz.m3u8",
+            {"title": "x36xhzz"})
+        self.assertTrue(target["output_stem"].isdigit())
+
+    def test_falls_back_to_epoch_when_no_title(self):
+        stem = self.build({}).get("output_stem", "")
+        self.assertTrue(stem.isdigit())
+        self.assertGreaterEqual(int(stem), 1700000000)
+
+
+class YtDlpOutputTemplateTests(unittest.TestCase):
+    def test_escapes_percent_for_yt_dlp(self):
+        self.assertEqual(
+            m3u8_grabber.yt_dlp_output_template("/tmp/100% Pure %(x)s.mp4"),
+            "/tmp/100%% Pure %%(x)s.mp4",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

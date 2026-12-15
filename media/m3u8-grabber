@@ -127,6 +127,18 @@ def fallback_title(page_url):
     return f"{host}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
 
 
+def title_file_stem(title, fallback):
+    """Return the title as a filename stem, keeping every character except
+    the ones a filesystem rejects. Dots in the title are kept."""
+    text = ILLEGAL_CHARS.sub("_", title or "")
+    text = WHITESPACE.sub(" ", text).strip().strip(". ")
+    text = text[:MAX_TITLE_LEN]
+    # Cap UTF-8 byte length so multi-byte titles stay under filesystem limits
+    # even with extensions like .mp4.part appended.
+    text = text.encode("utf-8")[:200].decode("utf-8", errors="ignore").rstrip(". ")
+    return text or fallback
+
+
 def output_stem_for(page_url, title, video_id=""):
     """Build a unique filename stem from title and a short page-URL hash."""
     base = sanitize_title(title) or "video"
@@ -323,8 +335,24 @@ def open_in_brave(url):
         return False
 
 
+def yt_dlp_output_template(path):
+    """Escape '%' so yt-dlp treats the output path literally, not as a template."""
+    return path.replace("%", "%%")
+
+
+def yt_dlp_error_summary(stderr_text, limit=3):
+    """Return the last few non-empty stderr lines, preferring ERROR lines."""
+    lines = [line.strip() for line in (stderr_text or "").splitlines()
+             if line.strip()]
+    errors = [line for line in lines if line.startswith("ERROR")]
+    return "\n".join((errors or lines)[-limit:])
+
+
 def yt_dlp_probe(url):
-    """Return yt-dlp metadata dict for a page URL, or None."""
+    """Return (metadata dict or None, error text).
+
+    error text explains why extraction failed, using yt-dlp's stderr.
+    """
     try:
         result = subprocess.run(
             [
@@ -333,15 +361,23 @@ def yt_dlp_probe(url):
             ],
             capture_output=True, text=True, timeout=90,
         )
-    except Exception:
-        return None
-    if result.returncode != 0 or not result.stdout.strip():
-        return None
+    except subprocess.TimeoutExpired:
+        return None, "yt-dlp timed out after 90 s"
+    except (OSError, ValueError) as error:
+        return None, f"yt-dlp failed to start: {error}"
+    if result.returncode != 0:
+        summary = yt_dlp_error_summary(result.stderr)
+        return None, f"exit {result.returncode}" + (
+            f"\n{summary}" if summary else "")
+    if not result.stdout.strip():
+        return None, "yt-dlp returned no metadata"
     try:
         data = json.loads(result.stdout)
-    except ValueError:
-        return None
-    return data if isinstance(data, dict) else None
+    except ValueError as error:
+        return None, f"yt-dlp returned invalid JSON: {error}"
+    if not isinstance(data, dict):
+        return None, "yt-dlp returned unexpected metadata"
+    return data, ""
 
 
 def probe_thumbnail_urls(metadata):
@@ -1250,8 +1286,22 @@ class GrabberApp:
             daemon=True,
         ).start()
 
-    def _build_target_from_probe(self, page_url, metadata, fallback_thumb=""):
-        """Build a gallery target dict from yt-dlp metadata."""
+    def _html_page_title(self, page_url):
+        """Return the page's HTML <title>, or "" if it can't be read."""
+        if urllib.parse.urlparse(page_url).scheme.lower() not in ("http", "https"):
+            return ""
+        try:
+            return extract_title(fetch_html(page_url))
+        except Exception as error:
+            self.log(f"Could not read page title: {error}")
+            return ""
+
+    def _build_target_from_probe(self, page_url, metadata, fallback_thumb="",
+                                 page_title=""):
+        """Build a gallery target dict from yt-dlp metadata.
+
+        The download filename uses page_title (the HTML <title>) when given.
+        """
         title = (metadata.get("title") or metadata.get("fulltitle")
                  or extract_title("") or fallback_title(page_url))
         duration = metadata.get("duration")
@@ -1264,7 +1314,14 @@ class GrabberApp:
         thumb_urls = probe_thumbnail_urls(metadata)
         if fallback_thumb and fallback_thumb not in thumb_urls:
             thumb_urls.insert(0, fallback_thumb)
-        stem = output_stem_for(page_url, title, video_id)
+        # For a direct .m3u8/.mp4 link, yt-dlp's title is just the link's file
+        # name, so it doesn't count as a page name.
+        direct_media = urllib.parse.urlparse(page_url).path.lower().endswith(
+            (".m3u8", ".mp4"))
+        yt_title = "" if direct_media else (
+            metadata.get("title") or metadata.get("fulltitle") or "")
+        name_source = page_title or yt_title
+        stem = title_file_stem(name_source, str(int(time.time())))
         return {
             "url": metadata.get("webpage_url") or page_url,
             "page_url": page_url,
@@ -1289,10 +1346,12 @@ class GrabberApp:
 
         self.set_status("Probing page with yt-dlp…")
         self.log(f"Probing: {url}")
-        metadata = yt_dlp_probe(url)
+        metadata, probe_error = yt_dlp_probe(url)
         if not metadata:
             self.set_status("yt-dlp could not extract this page.")
             self.log(f"yt-dlp failed to extract: {url}")
+            if probe_error:
+                self.log(f"  {probe_error}")
             return
 
         title = (metadata.get("title") or metadata.get("fulltitle")
@@ -1322,7 +1381,9 @@ class GrabberApp:
         self.current_page_url = url
         self.log(f"Scanned: {title}")
 
-        target = self._build_target_from_probe(url, metadata)
+        page_title = self._html_page_title(url)
+        target = self._build_target_from_probe(url, metadata,
+                                               page_title=page_title)
         thumbnail_png = self._load_thumbnail(target)
         self.root.after(
             0, self._add_gallery_result, title, target, thumbnail_png,
@@ -1388,9 +1449,11 @@ class GrabberApp:
             self.set_status(
                 f"Probing related page {queued + 1}/{MAX_VIDEOS_PER_SCAN}…"
             )
-            related_meta = yt_dlp_probe(href)
+            related_meta, probe_error = yt_dlp_probe(href)
             if not related_meta:
                 self.log(f"yt-dlp could not extract: {href}")
+                if probe_error:
+                    self.log(f"  {probe_error}")
                 continue
             rel_duration = related_meta.get("duration")
             if (
@@ -1541,7 +1604,7 @@ class GrabberApp:
             "--referer", referer,
             "--add-header", "Accept:*/*",
             "--format", "best[height=1080]/best[height=720]/best",
-            "--output", out_path,
+            "--output", yt_dlp_output_template(out_path),
         ]
         if output_ext == "mp4":
             command.extend([
