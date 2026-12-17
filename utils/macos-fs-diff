@@ -104,11 +104,13 @@ def traverse(roots, output, hash_files, jobs, db):
     output_info = os.stat(output)
     output_id = (output_info.st_dev, output_info.st_ino)
 
-    def inspect(path, root, device, info, rows, issues, directories):
+    devices = {}
+
+    def inspect(path, root, info, rows, issues, directories):
         if (info.st_dev, info.st_ino) == output_id or below(path, output):
             issues.append((os.fsencode(path), "excluded", "snapshot output"))
             return
-        if (root == "/" and path in STARTUP_EXCLUSIONS) or info.st_dev != device:
+        if (root == "/" and path in STARTUP_EXCLUSIONS) or info.st_dev not in devices[root]:
             issues.append((os.fsencode(path), "excluded", "mount or system volume boundary"))
             return
         try:
@@ -121,7 +123,7 @@ def traverse(roots, output, hash_files, jobs, db):
                 return
         rows.append((os.fsencode(path), pack_entry(value)))
         if stat.S_ISDIR(info.st_mode):
-            directories.append((path, root, device))
+            directories.append((path, root, info.st_dev))
 
     def scan(tasks, limit):
         pending = list(tasks)
@@ -140,7 +142,7 @@ def traverse(roots, output, hash_files, jobs, db):
                             path = os.path.join(directory, child.name)
                             try:
                                 info = child.stat(follow_symlinks=False)
-                                inspect(path, root, device, info, rows, issues, pending)
+                                inspect(path, root, info, rows, issues, pending)
                             except OSError as exc:
                                 issues.append((os.fsencode(path), "error", str(exc)))
                 finally:
@@ -157,7 +159,13 @@ def traverse(roots, output, hash_files, jobs, db):
     for root in roots:
         try:
             info = os.lstat(root)
-            inspect(root, root, info.st_dev, info, rows, issues, waiting)
+            devices[root] = {info.st_dev}
+            if root == "/":
+                # Firmlinks expose writable startup Data paths in the root namespace.
+                # STARTUP_EXCLUSIONS still prunes the backing mount and its aliases.
+                with contextlib.suppress(FileNotFoundError):
+                    devices[root].add(os.stat("/System/Volumes/Data").st_dev)
+            inspect(root, root, info, rows, issues, waiting)
         except FileNotFoundError:
             continue
         except OSError as exc:
