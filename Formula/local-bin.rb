@@ -34,7 +34,8 @@ class LocalBin < Formula
   desc "Personal CLI scripts: image pipeline, renaming, rsync, DNS, media"
   homepage "https://github.com/qwts/local-bin"
   url "https://github.com/qwts/local-bin.git",
-      revision: "9fdf81a9ca19d284942975485428cc4f984295c6"
+      tag: "v0.2.4",
+      revision: "bbd7425b5610b4f49f9728aff6ffdf78265764cb"
   version "0.2.4"
   license :cannot_represent
 
