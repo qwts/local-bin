@@ -1,0 +1,1155 @@
+#!/usr/bin/python3
+"""Capture macOS filesystem changes and build reversible disk images."""
+import argparse
+import collections
+import concurrent.futures
+import contextlib
+import ctypes
+import datetime
+import errno
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+STARTUP_EXCLUSIONS = ("/dev", "/home", "/System/Volumes", "/Volumes")
+DB_NAME = "manifest.sqlite"
+ENTRY_FIELDS = ("mode", "uid", "gid", "flags", "mtime", "ctime", "inode",
+                "device", "links", "size", "sha256", "target", "rdev")
+TAR = ["/usr/bin/tar", "--acls", "--xattrs", "--mac-metadata"]
+LIBC = ctypes.CDLL(None, use_errno=True)
+
+
+def below(path, parent):
+    return parent == "/" or path == parent or path.startswith(parent + "/")
+
+
+def physical_path(path):
+    """Resolve parent symlinks while preserving a leaf symlink."""
+    path = os.path.abspath(path)
+    parent, name = os.path.split(path)
+    return os.path.join(os.path.realpath(parent), name)
+
+
+def digest(path):
+    hasher = hashlib.sha256()
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            raise ValueError(f"Expected a regular file while hashing {path}")
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def entry(path, info, hash_files):
+    result = dict(mode=info.st_mode, uid=info.st_uid, gid=info.st_gid,
+                  flags=info.st_flags, mtime=info.st_mtime_ns, ctime=info.st_ctime_ns,
+                  inode=info.st_ino, device=info.st_dev, links=info.st_nlink)
+    if stat.S_ISREG(info.st_mode):
+        result["size"] = info.st_size
+        if hash_files:
+            # Opening a dataless file can download it from a cloud provider.
+            if info.st_flags & 0x40000000:  # SF_DATALESS
+                raise ValueError("dataless file was skipped for content hashing")
+            result["sha256"] = digest(path)
+            current = os.lstat(path)
+            if (current.st_ino, current.st_dev, current.st_ctime_ns) != (
+                    info.st_ino, info.st_dev, info.st_ctime_ns):
+                raise ValueError("file changed while being hashed")
+    elif stat.S_ISLNK(info.st_mode):
+        result["target"] = os.readlink(path)
+    elif stat.S_ISCHR(info.st_mode) or stat.S_ISBLK(info.st_mode):
+        result["rdev"] = info.st_rdev
+    return result
+
+
+def pack_entry(value):
+    return json.dumps([value.get(key) for key in ENTRY_FIELDS], separators=(",", ":"))
+
+
+def unpack_entry(data):
+    return {key: value for key, value in zip(ENTRY_FIELDS, json.loads(data)) if value is not None}
+
+
+def snapshot_roots(args):
+    default = ["/Applications", "/Library", "/usr/local", "/opt/homebrew",
+               "/private/etc", "/private/var/db/receipts"]
+    if not any(os.path.realpath(root) == "/" for root in args.root) and not args.only_roots:
+        homes = [str(p) for p in Path("/Users").iterdir() if p.is_dir() and p.name != "Shared"]
+        if not below(os.environ["HOME"], "/Users"):
+            homes.append(os.environ["HOME"])
+        default.extend(os.path.join(home, leaf) for home in homes for leaf in ("Applications", "Library"))
+    else:
+        default = []
+    roots = sorted({os.path.realpath(path) for path in default + args.root})
+    if "/" in roots:
+        # External volumes are separate scans. The backing Data volume is
+        # already represented by the firmlinks exposed through /.
+        volumes = [p for p in roots[1:] if p.startswith("/Volumes/")]
+        return ["/"] + [p for p in volumes if not any(p != q and below(p, q) for q in volumes)]
+    return [p for p in roots if not any(p != q and below(p, q) for q in roots)]
+
+
+def traverse(roots, output, hash_files, jobs, db):
+    output_info = os.stat(output)
+    output_id = (output_info.st_dev, output_info.st_ino)
+
+    def inspect(path, root, device, info, rows, issues, directories):
+        if (info.st_dev, info.st_ino) == output_id or below(path, output):
+            issues.append((os.fsencode(path), "excluded", "snapshot output"))
+            return
+        if (root == "/" and path in STARTUP_EXCLUSIONS) or info.st_dev != device:
+            issues.append((os.fsencode(path), "excluded", "mount or system volume boundary"))
+            return
+        try:
+            value = entry(path, info, hash_files)
+        except (OSError, ValueError) as exc:
+            issues.append((os.fsencode(path), "error", str(exc)))
+            try:
+                value = entry(path, info, False)
+            except OSError:
+                return
+        rows.append((os.fsencode(path), pack_entry(value)))
+        if stat.S_ISDIR(info.st_mode):
+            directories.append((path, root, device))
+
+    def scan(tasks, limit):
+        pending = list(tasks)
+        rows, issues = [], []
+        for _ in range(limit):
+            if not pending:
+                break
+            directory, root, device = pending.pop()
+            try:
+                fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    if os.fstat(fd).st_dev != device:
+                        raise ValueError("directory crossed a mount boundary during capture")
+                    with os.scandir(fd) as entries:
+                        for child in entries:
+                            path = os.path.join(directory, child.name)
+                            try:
+                                info = child.stat(follow_symlinks=False)
+                                inspect(path, root, device, info, rows, issues, pending)
+                            except OSError as exc:
+                                issues.append((os.fsencode(path), "error", str(exc)))
+                finally:
+                    os.close(fd)
+            except (OSError, ValueError) as exc:
+                issues.append((os.fsencode(directory), "error", str(exc)))
+        return pending, rows, issues
+
+    def write(batch, errors):
+        db.executemany("INSERT INTO entries VALUES (?, ?)", batch)
+        db.executemany("INSERT INTO issues VALUES (?, ?, ?)", errors)
+
+    rows, issues, waiting = [], [], []
+    for root in roots:
+        try:
+            info = os.lstat(root)
+            inspect(root, root, info.st_dev, info, rows, issues, waiting)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            issues.append((os.fsencode(root), "error", str(exc)))
+    write(rows, issues)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+        running = set()
+        # Seed several independent subtrees before allowing long worker batches.
+        while waiting and len(waiting) < jobs:
+            tasks, rows, issues = scan([waiting.pop(0)], 1)
+            waiting.extend(tasks)
+            write(rows, issues)
+        while waiting or running:
+            while waiting and len(running) < jobs:
+                running.add(pool.submit(scan, [waiting.pop()], 128))
+            finished, running = concurrent.futures.wait(
+                running, return_when=concurrent.futures.FIRST_COMPLETED)
+            for future in finished:
+                tasks, batch, errors = future.result()
+                waiting.extend(tasks)
+                write(batch, errors)
+
+
+def archive(source, output):
+    run(TAR + ["-cpf", str(output), "-C", os.path.dirname(source), "--", os.path.basename(source)])
+
+
+def extract(payload, directory):
+    run(TAR + ["-xpf", str(payload), "-C", str(directory)])
+
+
+def run(command, **kwargs):
+    return subprocess.run(command, check=True, **kwargs)
+
+
+def scan_snapshot(config_file, destination):
+    config = json.loads(Path(config_file).read_text())
+    config["capture_started_us"] = time.time_ns() // 1_000
+    with sqlite3.connect(destination / "incomplete.sqlite") as db:
+        db.executescript("""
+            CREATE TABLE entries (path BLOB PRIMARY KEY, data TEXT NOT NULL) WITHOUT ROWID;
+            CREATE TABLE issues (path BLOB, kind TEXT, detail TEXT);
+            CREATE INDEX issue_paths ON issues(path);
+            CREATE TABLE metadata (config TEXT NOT NULL);
+        """)
+        traverse(config["roots"], config["output"], config["hash"], config["jobs"], db)
+        retained = {}
+        for selected in config.pop("retain"):
+            catalog = covered_entries(db, config, selected)
+            if catalog:
+                name = f"baseline-{len(retained):04d}.tar"
+                signature = fingerprint(selected, catalog)
+                verify_live(catalog, config["hash"])
+                archive(selected, destination / name)
+                if fingerprint(selected) != signature:
+                    raise ValueError(f"Path changed while saving its baseline: {selected}")
+                retained[selected] = [name, signature]
+        config["retained"] = retained
+        config["capture_finished_us"] = time.time_ns() // 1_000
+        db.execute("INSERT INTO metadata VALUES (?)", (json.dumps(config),))
+        error_count = db.execute("SELECT count(*) FROM issues WHERE kind='error'").fetchone()[0]
+        entry_count = db.execute("SELECT count(*) FROM entries").fetchone()[0]
+    user, group = config["owner"]
+    if os.geteuid() == 0:
+        for path in destination.iterdir():
+            os.chown(path, user, group)
+    (destination / "incomplete.sqlite").rename(destination / DB_NAME)
+    print(f"Recorded {entry_count:,} paths and {error_count:,} scan errors.", flush=True)
+    if error_count:
+        print("Some paths could not be read. Use 'issues' to inspect gaps.", flush=True)
+
+
+def validate_snapshot_name(name):
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", name) or name in {".", "..", "reports"}:
+        raise ValueError("Invalid snapshot name")
+
+
+def capture(args, base):
+    name = args.name
+    validate_snapshot_name(name)
+    roots = snapshot_roots(args)
+    if not roots:
+        raise ValueError("Specify at least one --root with --only-roots")
+    if not 1 <= args.jobs <= 16:
+        raise ValueError("--jobs must be between 1 and 16")
+    selected = [physical_path(path) for path in args.retain]
+    for path in selected:
+        validate_selection(path, base)
+    config = dict(roots=roots, output=str(base), hash=args.hash, jobs=args.jobs,
+                  retain=selected, owner=[os.getuid(), os.getgid()],
+                  receipts=run(["/usr/sbin/pkgutil", "--pkgs"], capture_output=True, text=True).stdout.splitlines())
+    base.mkdir(parents=True, exist_ok=True)
+    destination = base / name
+    destination.mkdir(mode=0o700)
+    started = time.monotonic()
+    try:
+        config_file = destination / "scan-config.json"
+        config_file.write_text(json.dumps(config))
+        print(f"Scanning {', '.join(roots)} with up to {args.jobs} workers.", flush=True)
+        if args.unprivileged or os.geteuid() == 0:
+            scan_snapshot(config_file, destination)
+        else:
+            run(["/usr/bin/sudo", sys.executable, os.path.realpath(__file__),
+                 "_scan", str(config_file), str(destination)])
+        config_file.unlink()
+    except BaseException:
+        shutil.rmtree(destination)
+        raise
+    print(f"Snapshot saved in {time.monotonic() - started:.1f}s to {destination}")
+
+
+def open_snapshot(base, name):
+    folder = base / name
+    database = folder / DB_NAME
+    if not database.is_file():
+        raise ValueError(f"No completed snapshot at {folder}")
+    return folder, sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
+
+
+def config_of(db):
+    return json.loads(db.execute("SELECT config FROM metadata").fetchone()[0])
+
+
+def require_compatible(before, after):
+    for key in ("roots", "output", "hash"):
+        if before[key] != after[key]:
+            raise ValueError(f"Snapshots use different {key}; use the same capture options")
+
+
+def bounds(path):
+    encoded = os.fsencode(path)
+    prefix = encoded.rstrip(b"/") + b"/"
+    return encoded, prefix, prefix[:-1] + b"0"
+
+
+def covered_entries(db, config, path):
+    owners = [root for root in config["roots"] if below(path, root)]
+    if not owners:
+        raise ValueError(f"Path falls outside the capture roots: {path}")
+    exact, start, stop = bounds(path)
+    gaps = db.execute("SELECT path FROM issues WHERE path=? OR (path>=? AND path<?)",
+                      (exact, start, stop)).fetchone()
+    if not gaps:
+        scope = max(owners, key=len)
+        for parent in Path(path).parents:
+            if not below(str(parent), scope):
+                break
+            gaps = db.execute("SELECT path FROM issues WHERE path=?", (os.fsencode(parent),)).fetchone()
+            if gaps:
+                break
+    if gaps:
+        raise ValueError(f"Incomplete coverage of {path} at {os.fsdecode(gaps[0])}")
+    return {os.fsdecode(p): unpack_entry(data) for p, data in db.execute(
+        "SELECT path, data FROM entries WHERE path=? OR (path>=? AND path<?)", (exact, start, stop))}
+
+
+def verify_live(catalog, hash_files):
+    for path, expected in catalog.items():
+        actual = entry(path, os.lstat(path), hash_files)
+        if actual != expected:
+            raise ValueError(f"Path differs from its capture: {path}")
+
+
+def compare(args, base):
+    old_folder, old = open_snapshot(base, args.before)
+    new_folder, new = open_snapshot(base, args.after)
+    with contextlib.closing(old), contextlib.closing(new):
+        before, after = config_of(old), config_of(new)
+        require_compatible(before, after)
+        old.execute("ATTACH DATABASE ? AS newer", ((new_folder / DB_NAME).resolve().as_uri() + "?mode=ro",))
+        report = change_report(base, old_folder, new_folder).parent
+        report.mkdir(parents=True, exist_ok=True)
+        gaps = [[], []]
+        for index, database in enumerate((old, new)):
+            gaps[index] = {p for (p,) in database.execute("SELECT DISTINCT path FROM issues")}
+        with tempfile.NamedTemporaryFile(mode="w", dir=report, delete=False) as output:
+            temporary = Path(output.name)
+            try:
+                counts = dict(added=0, removed=0, modified=0, uncertain=0)
+                for rows in (
+                    old.execute("""SELECT a.path,a.data,b.data FROM entries a
+                                   LEFT JOIN newer.entries b USING(path)
+                                   WHERE b.data IS NULL OR a.data != b.data"""),
+                    old.execute("""SELECT b.path,NULL,b.data FROM newer.entries b
+                                    LEFT JOIN entries a USING(path) WHERE a.path IS NULL"""),
+                ):
+                    for raw, prior, current in rows:
+                        kind = "modified" if prior and current else "removed" if prior else "added"
+                        path = os.fsdecode(raw)
+                        other_gaps = gaps[0 if prior is None else 1]
+                        if not (prior and current) and any(
+                            os.fsencode(p) in other_gaps for p in (path, *map(str, Path(path).parents))
+                        ):
+                            kind = "uncertain"
+                        counts[kind] += 1
+                        output.write(json.dumps(dict(change=kind, path=path, before=unpack_entry(prior) if prior else None,
+                                                     after=unpack_entry(current) if current else None)) + "\n")
+                output.flush()
+                temporary.replace(report / "changes.jsonl")
+            finally:
+                if temporary.exists():
+                    temporary.unlink()
+        for label, a, b in (("added", after, before), ("removed", before, after)):
+            receipts = sorted(set(a["receipts"]) - set(b["receipts"]))
+            (report / f"package-receipts-{label}.txt").write_text("".join(p + "\n" for p in receipts))
+        print(", ".join(f"{count:,} {kind}" for kind, count in counts.items()))
+        print(report / "changes.jsonl")
+
+
+def validate_selection(path, base):
+    if path == "/" or any(below(path, p) for p in ("/dev", "/home", "/System/Volumes", str(base))):
+        raise ValueError(f"Cannot package or replay {path}")
+    if below(str(base), path) or os.path.ismount(path):
+        raise ValueError(f"Cannot package a mount point or snapshot ancestor: {path}")
+
+
+def extended_metadata(path):
+    """Read Darwin xattrs and extended ACL without following a leaf symlink."""
+    encoded = os.fsencode(path)
+    LIBC.listxattr.restype = LIBC.getxattr.restype = ctypes.c_ssize_t
+    nofollow = 1
+    size = LIBC.listxattr(encoded, None, ctypes.c_size_t(0), nofollow)
+    if size < 0:
+        raise OSError(ctypes.get_errno(), "listxattr failed", path)
+    names = ctypes.create_string_buffer(size)
+    if size and LIBC.listxattr(encoded, names, ctypes.c_size_t(size), nofollow) != size:
+        raise OSError(ctypes.get_errno(), "xattrs changed during read", path)
+    result = {}
+    for name in names.raw.rstrip(b"\0").split(b"\0"):
+        if not name or name == b"com.apple.provenance":
+            continue
+        length = LIBC.getxattr(encoded, name, None, ctypes.c_size_t(0), 0, nofollow)
+        if length < 0:
+            raise OSError(ctypes.get_errno(), "getxattr failed", path)
+        data = ctypes.create_string_buffer(length)
+        if LIBC.getxattr(encoded, name, data, ctypes.c_size_t(length), 0, nofollow) != length:
+            raise OSError(ctypes.get_errno(), "xattr changed during read", path)
+        result[os.fsdecode(name)] = hashlib.sha256(data.raw).hexdigest()
+    LIBC.acl_get_link_np.restype = LIBC.acl_to_text.restype = ctypes.c_void_p
+    LIBC.acl_to_text.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    LIBC.acl_free.argtypes = [ctypes.c_void_p]
+    acl = LIBC.acl_get_link_np(encoded, 0x100)  # ACL_TYPE_EXTENDED
+    if not acl:
+        if ctypes.get_errno() != errno.ENOENT:
+            raise OSError(ctypes.get_errno(), "acl_get_link_np failed", path)
+        return result, None
+    try:
+        acl_text = LIBC.acl_to_text(acl, None)
+        if not acl_text:
+            raise OSError(ctypes.get_errno(), "acl_to_text failed", path)
+        try:
+            return result, ctypes.string_at(acl_text).hex()
+        finally:
+            LIBC.acl_free(acl_text)
+    finally:
+        LIBC.acl_free(acl)
+
+
+def fingerprint(path, catalog=None):
+    try:
+        root_info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    hasher = hashlib.sha256()
+    device = root_info.st_dev
+    seen = {}
+    links = {}
+    pending = [path]
+    visited = set()
+    while pending:
+        item = pending.pop()
+        visited.add(item)
+        info = os.lstat(item)
+        if info.st_dev != device or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)
+                                         or stat.S_ISLNK(info.st_mode)):
+            raise ValueError(f"Cannot archive mount point or special file: {item}")
+        if info.st_flags & (0x40000000 | 0x00000006 | 0x00060000):
+            raise ValueError(f"Cannot safely replay a dataless, immutable or append-only path: {item}")
+        relative = os.path.relpath(item, path)
+        value = entry(item, info, True)
+        for key in ("ctime", "inode", "device", "links"):
+            del value[key]
+        if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+            value["hardlink"] = seen.setdefault(info.st_ino, relative)
+            links.setdefault(info.st_ino, [0, info.st_nlink])[0] += 1
+        value["xattrs"], value["acl"] = extended_metadata(item)
+        hasher.update(json.dumps([relative, value], sort_keys=True).encode() + b"\n")
+        if stat.S_ISDIR(info.st_mode):
+            with os.scandir(item) as children:
+                pending.extend(sorted((child.path for child in children), reverse=True))
+    if any(found != total for found, total in links.values()):
+        raise ValueError(f"Hard links outside the selected tree: {path}")
+    if catalog is not None and visited != set(catalog):
+        raise ValueError(f"Path list changed since capture: {path}")
+    return hasher.hexdigest()
+
+
+MUTATION_EVENTS = {
+    "create", "write", "rename", "unlink", "close", "truncate", "clone", "copyfile", "link",
+    "exchangedata", "setacl", "setattrlist", "setextattr", "deleteextattr",
+    "setflags", "setmode", "setowner", "utimes",
+}
+PROCESS_EVENTS = {"exec", "fork", "exit"}
+
+
+def audit_identity(token):
+    if isinstance(token, dict):
+        pid, version = token.get("pid"), token.get("pidversion")
+        if isinstance(pid, int) and pid > 0 and isinstance(version, int):
+            return pid, version
+    return None
+
+
+def event_path(file):
+    if isinstance(file, dict) and not file.get("path_truncated"):
+        path = file.get("path")
+        if isinstance(path, str) and os.path.isabs(path):
+            return os.path.normpath(path)
+    return None
+
+
+def named_path(directory, name):
+    parent = event_path(directory)
+    if parent and isinstance(name, str) and name not in ("", ".", "..") and "/" not in name:
+        return os.path.join(parent, name)
+    return None
+
+
+def writer_process(process):
+    return dict(executable=event_path(process.get("executable")),
+                identity=audit_identity(process.get("audit_token")),
+                parent=audit_identity(process.get("parent_audit_token")),
+                responsible=audit_identity(process.get("responsible_audit_token")),
+                signing_id=process.get("signing_id"))
+
+
+def normalize_writer_event(message):
+    """Select process identity and affected paths, leaving out exec args and environment."""
+    event = message.get("event")
+    if message.get("schema_version") != 1 or not isinstance(event, dict) or len(event) != 1:
+        raise ValueError("Unsupported eslogger event schema")
+    name, data = next(iter(event.items()))
+    timestamp = message["time"].replace("Z", "+00:00")
+    # eslogger emits nanoseconds, while Apple’s Python 3.9 accepts only
+    # millisecond or microsecond precision in fromisoformat.
+    timestamp = re.sub(r"\.(\d+)", lambda match: "." + match[1][:6].ljust(6, "0"), timestamp)
+    when = datetime.datetime.fromisoformat(timestamp)
+    if when.tzinfo is None:
+        raise ValueError("eslogger event time has no timezone")
+    epoch = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+    elapsed = when - epoch
+    microseconds = (elapsed.days * 86400 + elapsed.seconds) * 1_000_000 + elapsed.microseconds
+    result = dict(sequence=message.get("global_seq_num"), time=microseconds,
+                  event=name, process=writer_process(message["process"]), paths=[])
+    files = []
+    if name == "exec":
+        result["child"] = writer_process(data["target"])
+    elif name == "fork":
+        result["child"] = writer_process(data["child"])
+    elif name in {"create", "rename"}:
+        destination = data["destination"]
+        if name == "rename":
+            files.append(event_path(data.get("source")))
+        if "new_path" in destination:
+            target = destination["new_path"]
+            files.append(named_path(target.get("dir"), target.get("filename")))
+        else:
+            files.append(event_path(destination.get("existing_file")))
+    elif name in {"clone", "copyfile", "link"}:
+        if name == "link":
+            files.append(event_path(data.get("source")))
+        target = event_path(data["target_file"]) if data.get("target_file") else named_path(
+            data.get("target_dir"), data.get("target_filename", data.get("target_name")))
+        files.append(target)
+    elif name == "exchangedata":
+        files.extend(event_path(data.get(key)) for key in ("file1", "file2"))
+    elif name in MUTATION_EVENTS and (name != "close" or data.get("modified")):
+        files.append(event_path(data.get("target")))
+    elif name not in PROCESS_EVENTS and name != "close":
+        raise ValueError(f"Unsupported writer event: {name}")
+    result["paths"] = [path for path in files if path is not None]
+    result["unresolved_path"] = None in files
+    return result
+
+
+@contextlib.contextmanager
+def writer_session(output):
+    available = set(run(["/usr/bin/eslogger", "--list-events"], capture_output=True,
+                        text=True).stdout.split())
+    events = sorted((MUTATION_EVENTS | PROCESS_EVENTS) & available)
+    required = {"create", "write", "rename", "unlink", "close", "fork", "exec", "exit"}
+    if required - set(events):
+        raise ValueError("eslogger lacks required writer events")
+    if os.path.lexists(output):
+        raise ValueError(f"Event log already exists: {output}")
+    prefix = [] if os.geteuid() == 0 else ["/usr/bin/sudo", "-n"]
+    if prefix:
+        run(["/usr/bin/sudo", "-v"])
+    with open(output, "x", buffering=1) as stream:
+        command = prefix + ["/usr/bin/eslogger", *events]
+        with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as producer:
+            try:
+                yield producer, stream
+            finally:
+                stop_writer(producer)
+
+
+def stop_writer(producer):
+    if producer.poll() is None:
+        producer.terminate()
+        try:
+            producer.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            producer.kill()
+            producer.wait()
+
+
+def write_writer_events(producer, stream, output, observe):
+    previous_sequence = None
+    sequence_gaps = 0
+    try:
+        for line in producer.stdout:
+            try:
+                record = normalize_writer_event(json.loads(line))
+            except (ValueError, KeyError, AttributeError, TypeError) as exc:
+                stream.write(json.dumps(dict(error=str(exc))) + "\n")
+                continue
+            sequence = record["sequence"]
+            if not isinstance(sequence, int):
+                sequence_gaps += 1
+            elif previous_sequence is not None and sequence != previous_sequence + 1:
+                sequence_gaps += max(1, sequence - previous_sequence - 1)
+            previous_sequence = sequence if isinstance(sequence, int) else None
+            # Keep writes to the trace itself from generating more records.
+            if (record["paths"] and not record["unresolved_path"]
+                    and all(output in observed_paths(path) for path in record["paths"])):
+                continue
+            record["sequence_gaps"] = sequence_gaps
+            sequence_gaps = 0
+            stream.write(json.dumps(record) + "\n")
+            observe(record)
+    finally:
+        if sequence_gaps:
+            stream.write(json.dumps(dict(sequence_tail_gaps=sequence_gaps)) + "\n")
+
+
+def capture_writers(output):
+    output = physical_path(output)
+    first = True
+
+    def announce(_record):
+        nonlocal first
+        if first:
+            print("First event received. Start the baseline capture in another terminal.", flush=True)
+            first = False
+
+    with writer_session(output) as (producer, stream):
+        print(f"Recording writer events to {output}. Stop with Ctrl-C.", flush=True)
+        try:
+            write_writer_events(producer, stream, output, announce)
+            status = producer.wait()
+            if status or first:
+                raise RuntimeError(f"eslogger exited with status {status} before tracing completed")
+        except KeyboardInterrupt:
+            pass
+    print(f"Writer log saved to {output}")
+
+
+def wait_for_writer_marker(marker, observed, reader, producer):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if reader.done():
+            reader.result()
+            raise RuntimeError(f"Endpoint Security tracing stopped (eslogger status {producer.poll()})")
+        # eslogger suppresses events in its own process group. A short-lived
+        # process in a separate session lets us verify delivery on either side
+        # of the scan window, even when the machine is otherwise idle.
+        run(["/bin/sh", "-c", 'printf x > "$1"', "fsdiff-trace-marker", str(marker)],
+            start_new_session=True)
+        if observed.wait(timeout=0.3):
+            return
+    raise RuntimeError("No Endpoint Security marker event received. Check Full Disk Access and the writer log.")
+
+
+def track(args, base):
+    validate_snapshot_name(args.name)
+    if not sys.stdin.isatty():
+        raise ValueError("Run track in an interactive terminal")
+    if args.path and not args.image:
+        raise ValueError("--path requires --image")
+    if args.image and (Path(args.image).suffix != ".dmg" or os.path.lexists(args.image)):
+        raise ValueError("Use a new output path ending in .dmg")
+    if any(physical_path(app) == "/" for app in args.app):
+        raise ValueError("--app requires a bundle or executable path")
+    before_name = f"{args.name}-before"
+    after_name = f"{args.name}-after"
+    if any(os.path.lexists(base / name) for name in (before_name, after_name)):
+        raise ValueError(f"Tracking snapshots already exist for {args.name}; choose a new name")
+    report = change_report(base, Path(before_name), Path(after_name))
+    report.parent.mkdir(parents=True, exist_ok=True)
+    output = str(report.with_name("writers.jsonl"))
+    options = dict(root=args.root or ["/"], only_roots=args.only_roots, jobs=args.jobs,
+                   hash=args.hash, unprivileged=args.unprivileged)
+    with tempfile.TemporaryDirectory(prefix=".trace-", dir=base) as temp:
+        start_marker, end_marker = (Path(temp) / name for name in ("start", "end"))
+        observed = {str(marker): threading.Event() for marker in (start_marker, end_marker)}
+
+        def observe(record):
+            for location in record["paths"]:
+                for path in observed_paths(location):
+                    if path in observed:
+                        observed[path].set()
+
+        with writer_session(output) as (producer, stream), concurrent.futures.ThreadPoolExecutor(1) as pool:
+            reader = pool.submit(write_writer_events, producer, stream, output, observe)
+            try:
+                wait_for_writer_marker(start_marker, observed[str(start_marker)], reader, producer)
+                capture(argparse.Namespace(name=before_name, retain=args.retain, **options), base)
+                try:
+                    input("Run the app or installer, quit it, then press Return to capture the result. ")
+                except EOFError as exc:
+                    raise ValueError("The terminal closed before the after capture") from exc
+                if reader.done():
+                    reader.result()
+                    raise RuntimeError("Endpoint Security tracing stopped before the after capture")
+                capture(argparse.Namespace(name=after_name, retain=[], **options), base)
+                wait_for_writer_marker(end_marker, observed[str(end_marker)], reader, producer)
+            finally:
+                stop_writer(producer)
+        reader.result()
+
+    pair = dict(before=before_name, after=after_name)
+    compare(argparse.Namespace(**pair), base)
+    attribution = attribute(argparse.Namespace(events=output, app=args.app, **pair), base)
+    app_report = report.with_name("app-changes.txt")
+    with open(app_report, "w") as stream:
+        for row in attribution["changes"]:
+            if row["attribution"] == "app":
+                stream.write(f"{row['change']}\t{row['path']}\n")
+    print(f"App-attributed paths: {app_report}")
+    if args.image:
+        attribution_path = report.with_name("attribution.json")
+        _, old = open_snapshot(base, before_name)
+        _, new = open_snapshot(base, after_name)
+        with contextlib.closing(old), contextlib.closing(new):
+            configs = config_of(old), config_of(new)
+            # Check trace quality before offering any paths to package.
+            image_attribution(attribution_path, configs)
+        selected = args.path or pick_image_paths(attribution["changes"], configs[0]["retained"])
+        if selected:
+            build_image(argparse.Namespace(output=args.image, path=selected,
+                                          attribution=str(attribution_path), **pair), base)
+
+
+def pick_image_paths(changes, retained):
+    candidates = sorted(row["path"] for row in changes if row["attribution"] == "app"
+                        and (row["change"] == "added" or row["path"] in retained))
+    if not candidates:
+        print("No app-attributed additions or retained paths are available for the image.")
+        return []
+    for index, path in enumerate(candidates, start=1):
+        print(f"{index:>4}  {path}")
+    while True:
+        answer = input("Choose image paths by number, separated by spaces, or press Return to skip. ").split()
+        if not answer:
+            return []
+        try:
+            numbers = list(dict.fromkeys(int(value) for value in answer))
+            if not all(1 <= number <= len(candidates) for number in numbers):
+                raise ValueError
+        except ValueError:
+            print(f"Enter numbers from 1 to {len(candidates)}.")
+            continue
+        selected = [candidates[number - 1] for number in numbers]
+        return [path for path in selected if not any(path != parent and below(path, parent) for parent in selected)]
+
+
+def snapshot_pair(configs):
+    return [config.get("capture_started_us") for config in configs]
+
+
+def change_report(base, before, after):
+    return base / "reports" / f"{before.name}-to-{after.name}" / "changes.jsonl"
+
+
+def observed_paths(path):
+    yield path
+    prefix = "/System/Volumes/Data/"
+    if path.startswith(prefix):
+        yield "/" + path[len(prefix):]
+    elif path.startswith(("/var/", "/tmp/", "/etc/")):
+        yield "/private" + path
+
+
+def correlate_writers(changes, records, apps, start, end):
+    evidence = {path: set() for path in changes}
+    descendants = {}
+    for path in changes:
+        for parent in Path(path).parents:
+            descendants.setdefault(str(parent), []).append(path)
+    app_processes = set()
+    first_time, last_time, previous = None, None, None
+    missing_sequences = 0
+    decode_errors = 0
+    unresolved_paths = 0
+
+    def is_app(process):
+        executable = process.get("executable")
+        return bool(executable and any(below(executable, app) for app in apps)) or any(
+            process.get(key) is not None and tuple(process[key]) in app_processes
+            for key in ("identity", "parent", "responsible")
+        )
+
+    for record in records:
+        if "error" in record:
+            decode_errors += 1
+            continue
+        if "sequence_tail_gaps" in record:
+            missing_sequences += record["sequence_tail_gaps"]
+            continue
+        when, sequence = record["time"], record["sequence"]
+        first_time = when if first_time is None else min(first_time, when)
+        last_time = when if last_time is None else max(last_time, when)
+        if "sequence_gaps" in record:
+            missing_sequences += record["sequence_gaps"]
+        elif not isinstance(sequence, int):
+            missing_sequences += 1
+        elif previous is not None and sequence != previous + 1:
+            missing_sequences += max(1, sequence - previous - 1)
+        previous = sequence if isinstance(sequence, int) else None
+        process, name = record["process"], record["event"]
+        attributed = is_app(process)
+        identity = process.get("identity")
+        if attributed and identity:
+            app_processes.add(tuple(identity))
+        child = record.get("child")
+        if child and child.get("identity") and (attributed or is_app(child)):
+            app_processes.add(tuple(child["identity"]))
+        if name == "exit" and identity:
+            app_processes.discard(tuple(identity))
+        if not start <= when <= end:
+            continue
+        if record.get("unresolved_path"):
+            unresolved_paths += 1
+        actor = process.get("executable")
+        group = "app" if attributed else "other" if actor or identity else "unknown"
+        writer = (group, actor or "", identity[0] if identity else None,
+                  identity[1] if identity else None, process.get("signing_id") or "", name)
+        for recorded_path in record["paths"]:
+            for path in observed_paths(recorded_path):
+                if path in evidence:
+                    evidence[path].add((*writer, "path"))
+                # Renames of directories affect the identities of descendant paths.
+                if name == "rename":
+                    for descendant in descendants.get(path, ()):
+                        evidence[descendant].add((*writer, "ancestor rename"))
+
+    rows = {}
+    for path, writers in evidence.items():
+        groups = {writer[0] for writer in writers}
+        if "app" in groups and len(groups) > 1:
+            status = "mixed"
+        elif "other" in groups:
+            status = "other"
+        elif any(writer[0] == "app" and writer[-1] == "path" for writer in writers):
+            status = "app"
+        else:
+            status = "unattributed"
+        rows[path] = dict(change=changes[path], attribution=status,
+                          writers=[dict(zip(("group", "executable", "pid", "pidversion", "signing_id",
+                                             "event", "match"), w)) for w in sorted(writers, key=repr)])
+    quality = dict(brackets_scans=first_time is not None and first_time <= start and last_time >= end,
+                   sequence_gaps=missing_sequences, decode_errors=decode_errors,
+                   unresolved_paths=unresolved_paths)
+    return rows, quality
+
+
+def attribute(args, base):
+    old_folder, old = open_snapshot(base, args.before)
+    new_folder, new = open_snapshot(base, args.after)
+    with contextlib.closing(old), contextlib.closing(new):
+        configs = config_of(old), config_of(new)
+        require_compatible(*configs)
+    start, finish = configs[0].get("capture_started_us"), configs[1].get("capture_finished_us")
+    if not (start and finish and start < finish):
+        raise ValueError("Attribution requires fresh captures in before/after order")
+    report = change_report(base, old_folder, new_folder)
+    with report.open() as source:
+        changes = {row["path"]: row["change"] for row in map(json.loads, source)}
+    apps = [physical_path(app) for app in args.app]
+    if "/" in apps:
+        raise ValueError("--app requires a bundle or executable path")
+    with open(args.events) as events:
+        rows, quality = correlate_writers(changes, map(json.loads, events), apps, start, finish)
+    result = dict(version=1, captures=snapshot_pair(configs), apps=apps, log_quality=quality,
+                  changes=[dict(path=path, **row) for path, row in rows.items()])
+    destination = report.with_name("attribution.json")
+    with tempfile.NamedTemporaryFile(mode="w", dir=report.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump(result, stream, indent=2)
+            stream.write("\n")
+            stream.flush()
+            temporary.replace(destination)
+        finally:
+            if temporary.exists():
+                temporary.unlink()
+    counts = collections.Counter(row["attribution"] for row in rows.values())
+    print(", ".join(f"{counts[label]:,} {label}" for label in ("app", "other", "mixed", "unattributed")))
+    print(destination)
+    if not quality["brackets_scans"] or any(quality[key] for key in ("sequence_gaps", "decode_errors", "unresolved_paths")):
+        print(f"Incomplete event evidence. Image filtering unavailable for this report. {quality}", file=sys.stderr)
+    return result
+
+
+def image_attribution(filename, configs):
+    with open(filename) as source:
+        data = json.load(source)
+    if data["version"] != 1 or data["captures"] != snapshot_pair(configs):
+        raise ValueError("Attribution report is for a different capture pair")
+    quality = data["log_quality"]
+    if not quality["brackets_scans"] or any(quality[key] for key in ("sequence_gaps", "decode_errors", "unresolved_paths")):
+        raise ValueError("Writer evidence is incomplete; review the attribution report")
+    return {row["path"]: row for row in data["changes"]}
+
+
+def validate_attributed_tree(left, right, attributed):
+    changed = {path for path in left.keys() | right.keys() if left.get(path) != right.get(path)}
+    for path in sorted(changed):
+        row = attributed.get(path, {})
+        expected = "modified" if path in left and path in right else "added" if path in right else "removed"
+        if row.get("change") == expected and row.get("attribution") == "app":
+            continue
+        # Child operations also update parent-directory metadata without a separate write.
+        if expected == "modified" and row.get("attribution") == "unattributed" and not row.get("writers"):
+            previous, current = left[path], right[path]
+            keys = previous.keys() | current.keys()
+            fields = {key for key in keys if previous.get(key) != current.get(key)}
+            if (stat.S_ISDIR(previous["mode"]) and fields <= {"ctime", "mtime", "links"}
+                    and any(child != path and below(child, path) for child in changed)):
+                continue
+        raise ValueError(f"Image selection contains a change without exclusive observed app attribution: {path}")
+
+
+def build_image(args, base):
+    old_folder, old = open_snapshot(base, args.before)
+    _, new = open_snapshot(base, args.after)
+    output = Path(physical_path(args.output))
+    if output.suffix != ".dmg" or os.path.lexists(output):
+        raise ValueError("Use a new output path ending in .dmg")
+    selected = [physical_path(path) for path in args.path]
+    for index, path in enumerate(selected):
+        validate_selection(path, base)
+        if any(below(path, other) or below(other, path) for other in selected[:index]):
+            raise ValueError(f"Choose disjoint paths: {path}")
+        if below(str(output), path):
+            raise ValueError("The output image would be inside a selected tree")
+    with contextlib.closing(old), contextlib.closing(new), tempfile.TemporaryDirectory() as temp:
+        before, after = config_of(old), config_of(new)
+        require_compatible(before, after)
+        attributed = image_attribution(args.attribution, (before, after)) if args.attribution else None
+        staging = Path(temp) / "image"
+        staging.mkdir()
+        items = []
+        for index, path in enumerate(selected):
+            left = covered_entries(old, before, path)
+            right = covered_entries(new, after, path)
+            if left == right:
+                raise ValueError(f"No captured change at {path}")
+            if attributed is not None:
+                validate_attributed_tree(left, right, attributed)
+            item = {"path": path, "before": None, "after": None}
+            if left:
+                if path not in before["retained"]:
+                    raise ValueError(f"Missing original bytes for {path}. Capture before with --retain {path!r}.")
+                filename, signature = before["retained"][path]
+                item["before"] = [f"{index}-before.tar", signature]
+                shutil.copyfile(old_folder / filename, staging / item["before"][0])
+            if right:
+                verify_live(right, after["hash"])
+                signature = fingerprint(path, right)
+                verify_live(right, after["hash"])
+                item["after"] = [f"{index}-after.tar", signature]
+                archive(path, staging / item["after"][0])
+                verify_live(right, after["hash"])
+            elif os.path.lexists(path):
+                raise ValueError(f"Path reappeared after capture: {path}")
+            for side in ("before", "after"):
+                if item[side] is None:
+                    continue
+                filename, signature = item[side]
+                with tempfile.TemporaryDirectory(dir=temp) as unpacked:
+                    extract(staging / filename, unpacked)
+                    target = os.path.join(unpacked, os.path.basename(path))
+                    if fingerprint(target) != signature:
+                        raise ValueError(f"Archive did not preserve the {side} state of {path}")
+                    run(["/usr/bin/mkbom", unpacked, str(staging / f"{index}-{side}.bom")])
+            items.append(item)
+        (staging / "changes.json").write_text(json.dumps(dict(version=1, items=items), indent=2) + "\n")
+        with tempfile.TemporaryDirectory(dir=output.parent) as destination:
+            image = Path(destination) / output.name
+            run(["/usr/bin/hdiutil", "create", "-quiet", "-srcfolder", str(staging),
+                 "-fs", "APFS", "-format", "UDZO", "-volname", "Filesystem Changes", str(image)])
+            rename_exclusive(image, output)
+    print(output)
+
+
+def rename_exclusive(source, destination):
+    if LIBC.renamex_np(os.fsencode(source), os.fsencode(destination), 4):  # RENAME_EXCL
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(destination))
+
+
+@contextlib.contextmanager
+def mounted(image):
+    with tempfile.TemporaryDirectory(prefix="fsdiff-mount-", dir="/private/tmp") as mountpoint:
+        run(["/usr/sbin/diskutil", "image", "attach", "--readOnly", "--nobrowse",
+             "--mountPoint", mountpoint, os.path.abspath(image)], stdout=subprocess.DEVNULL)
+        try:
+            yield Path(mountpoint)
+        finally:
+            run(["/usr/sbin/diskutil", "eject", mountpoint], stdout=subprocess.DEVNULL)
+
+
+def replay(args, base):
+    # Images contain absolute destinations. Use only images you built or trust.
+    source, target = ("after", "before") if args.command == "remove" else ("before", "after")
+    with mounted(args.image) as root:
+        image = json.loads((root / "changes.json").read_text())
+        if image["version"] != 1:
+            raise ValueError("Unsupported filesystem image version")
+        plan = []
+        for item in image["items"]:
+            path = item["path"]
+            if not os.path.isabs(path) or path != physical_path(path):
+                raise ValueError(f"Destination is not a physical absolute path: {path}")
+            validate_selection(path, base)
+            if any(below(path, prev) or below(prev, path) for prev, *_ in plan):
+                raise ValueError(f"Overlapping destinations: {path}")
+            expected = item[source][1] if item[source] else None
+            wanted = item[target]
+            if wanted and not re.fullmatch(r"[0-9]+-(before|after)\.tar", wanted[0]):
+                raise ValueError("Invalid payload filename")
+            if fingerprint(path) != expected:
+                raise ValueError(f"Existing state has changed at {path}; nothing applied")
+            if not os.path.isdir(os.path.dirname(path)):
+                raise ValueError(f"Destination parent does not exist: {path}")
+            plan.append((path, expected, wanted))
+        for path, _, wanted in plan:
+            print(f"{'Restore' if wanted else 'Remove'} {path}")
+        if not args.apply:
+            print("Preview only. Pass --apply to make these changes.")
+            return
+
+        prepared, moved = [], []
+        keep_backups = False
+        try:
+            for path, expected, wanted in plan:
+                stage = Path(tempfile.mkdtemp(prefix=".fsdiff-", dir=os.path.dirname(path)))
+                prepared.append((path, expected, wanted, stage))
+                if wanted:
+                    extract(root / wanted[0], stage)
+                    if fingerprint(str(stage / os.path.basename(path))) != wanted[1]:
+                        raise ValueError(f"Payload did not reproduce {path}")
+            for path, expected, wanted, stage in prepared:
+                if path != physical_path(path) or fingerprint(path) != expected:
+                    raise ValueError(f"Destination changed during replay: {path}")
+                backup = stage / "previous"
+                staged = stage / os.path.basename(path)
+                if expected:
+                    backup = stage / ("previous-" + stage.name)
+                    rename_exclusive(path, backup)
+                moved.append([path, backup if expected else None, staged, False])
+                if wanted:
+                    rename_exclusive(staged, path)
+                    moved[-1][3] = True
+        except BaseException:
+            for path, backup, staged, installed in reversed(moved):
+                try:
+                    if installed:
+                        rename_exclusive(path, staged)
+                    if backup:
+                        rename_exclusive(backup, path)
+                except OSError as exc:
+                    keep_backups = True
+                    print(f"Rollback failed for {path}. Recovery files: {staged.parent}. {exc}", file=sys.stderr)
+            raise
+        finally:
+            for _, _, _, stage in prepared:
+                if not keep_backups:
+                    shutil.rmtree(stage)
+    print("Filesystem changes applied.")
+
+
+def add_capture_options(parser):
+    parser.add_argument("--root", action="append", default=[], help="add a scan root; / scans startup paths, plus any explicitly named volumes")
+    parser.add_argument("--only-roots", action="store_true", help="scan only the specified roots")
+    parser.add_argument("--jobs", type=int, choices=range(1, 17),
+                                default=int(os.environ.get("MACOS_FSDIFF_JOBS", min(os.cpu_count() or 1, 4))), metavar="1–16")
+    parser.add_argument("--hash", action="store_true", help="SHA-256 hash readable, local regular files in addition to stat metadata")
+    parser.add_argument("--unprivileged", action="store_true", help="skip administrator authorization")
+    parser.add_argument("--retain", action="append", default=[], metavar="PATH",
+                                help="keep original bytes of a path you expect to replace or delete")
+
+
+def main():
+    if sys.platform != "darwin":
+        raise ValueError("macOS is required")
+    os.umask(0o077)
+    if len(sys.argv) == 4 and sys.argv[1] == "_scan":
+        scan_snapshot(sys.argv[2], Path(sys.argv[3]))
+        return
+    base = Path(os.environ.get("MACOS_FSDIFF_DIR", str(Path.home() / "FilesystemSnapshots"))).resolve()
+    parser = argparse.ArgumentParser(
+        description=__doc__, epilog="Set MACOS_FSDIFF_DIR to move snapshot storage. Image replay uses absolute "
+        "paths. Quit the app before capture and replay, and use only images you trust.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    capture_parser = commands.add_parser("capture", help="record a live filesystem inventory")
+    capture_parser.add_argument("name")
+    add_capture_options(capture_parser)
+    tracker = commands.add_parser("track", help="guide one app test from capture through attribution")
+    tracker.add_argument("name")
+    tracker.add_argument("--app", action="append", required=True, metavar="PATH",
+                         help="bundle or executable to attribute")
+    tracker.add_argument("--image", metavar="FILE.dmg", help="choose app-attributed paths and build a filtered image")
+    tracker.add_argument("--path", action="append", default=[], metavar="PATH",
+                         help="select an image path up front; repeat for multiple paths")
+    add_capture_options(tracker)
+    compare_parser = commands.add_parser("compare", help="write a JSON Lines change report")
+    compare_parser.add_argument("before")
+    compare_parser.add_argument("after")
+    issues_parser = commands.add_parser("issues", help="list excluded or unreadable paths")
+    issues_parser.add_argument("snapshot")
+    image_parser = commands.add_parser("image", help="package selected paths and their BOMs into a disk image")
+    image_parser.add_argument("before")
+    image_parser.add_argument("after")
+    image_parser.add_argument("output")
+    image_parser.add_argument("path", nargs="+")
+    image_parser.add_argument("--attribution", metavar="REPORT", help="require observed app attribution for changed paths")
+    attribute_parser = commands.add_parser("attribute", help="match filesystem changes to observed writers")
+    attribute_parser.add_argument("before")
+    attribute_parser.add_argument("after")
+    attribute_parser.add_argument("events", help="log from events --writers")
+    attribute_parser.add_argument("--app", action="append", required=True, metavar="PATH",
+                                  help="bundle or executable to attribute, repeat for multiple paths")
+    for command in ("add", "remove"):
+        replay_parser = commands.add_parser(command, help=f"preview or {command} the changes in a disk image")
+        replay_parser.add_argument("image")
+        replay_parser.add_argument("--apply", action="store_true")
+    commands.add_parser("list", help="list completed snapshots")
+    events_parser = commands.add_parser("events", help="record live Endpoint Security events")
+    events_parser.add_argument("output", nargs="?", default=f"eslogger-events-{time.strftime('%Y%m%d-%H%M%S')}.jsonl")
+    events_parser.add_argument("--writers", action="store_true", help="record process identity and mutation paths")
+    commands.add_parser("help", help="display this help")
+    args = parser.parse_args()
+    if args.command in {"add", "remove"}:
+        replay(args, base)
+    elif args.command == "capture":
+        capture(args, base)
+    elif args.command == "track":
+        track(args, base)
+    elif args.command == "compare":
+        compare(args, base)
+    elif args.command == "attribute":
+        attribute(args, base)
+    elif args.command == "image":
+        build_image(args, base)
+    elif args.command == "issues":
+        _, db = open_snapshot(base, args.snapshot)
+        with contextlib.closing(db):
+            for path, kind, detail in db.execute("SELECT path,kind,detail FROM issues ORDER BY path"):
+                print(json.dumps(dict(path=os.fsdecode(path), kind=kind, detail=detail)))
+    elif args.command == "list":
+        if base.is_dir():
+            for path in sorted(base.iterdir()):
+                if (path / DB_NAME).is_file():
+                    print(path)
+    elif args.command == "events" and args.writers:
+        capture_writers(args.output)
+    elif args.command == "events":
+        with open(args.output, "xb") as output:
+            run(["/usr/bin/sudo", "/usr/bin/eslogger", "exec", "create", "write", "rename", "unlink"], stdout=output)
+    else:
+        parser.print_help()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, KeyError, sqlite3.Error, subprocess.CalledProcessError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
+    except (KeyboardInterrupt, EOFError):
+        sys.exit(130)
