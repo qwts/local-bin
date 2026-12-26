@@ -385,8 +385,6 @@ class TestMacosServiceAccount(unittest.TestCase):
             home_dir = os.path.join(tmpdir, "svc-home")
             os.makedirs(home_dir)
             od.users["existing-svc"]["NFSHomeDirectory"] = [home_dir]
-            # Fake user UID matches current process euid for ownership check
-            od.users["existing-svc"]["UniqueID"] = [str(os.geteuid())]
 
             rc, _out, err = run_cli(
                 ["remove", "existing-svc", "--remove-group", "--remove-home", "--force"],
@@ -427,6 +425,36 @@ class TestMacosServiceAccount(unittest.TestCase):
         rc, _out, err = run_cli(["remove", "existing-svc", "--remove-group"], od)
         self.assertEqual(rc, 1)
         self.assertIn("still has members", err)
+
+        od.groups["existing-svc"]["GroupMembership"] = []
+        od.groups["existing-svc"]["GroupMembers"] = ["11111111-2222-3333-4444-555555555555"]
+        rc, _out, err = run_cli(["remove", "existing-svc", "--remove-group"], od)
+        self.assertEqual(rc, 1)
+        self.assertIn("still has UUID members", err)
+
+        od.groups["existing-svc"]["GroupMembers"] = []
+        od.groups["existing-svc"]["NestedGroups"] = ["66666666-7777-8888-9999-aaaaaaaaaaaa"]
+        rc, _out, err = run_cli(["remove", "existing-svc", "--remove-group"], od)
+        self.assertEqual(rc, 1)
+        self.assertIn("still has nested groups", err)
+
+    def test_remove_home_refuses_when_nested_user_home_exists(self):
+        od = FakeOpenDirectory()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            parent_home = os.path.join(tmpdir, "svc-root")
+            nested_home = os.path.join(parent_home, "alice")
+            os.makedirs(nested_home)
+            od.users["existing-svc"]["NFSHomeDirectory"] = [parent_home]
+            od.users["alice"]["NFSHomeDirectory"] = [nested_home]
+
+            rc, _out, err = run_cli(
+                ["remove", "existing-svc", "--remove-home", "--force"],
+                od,
+            )
+            self.assertEqual(rc, 1)
+            self.assertIn("contains home directory of account 'alice'", err)
+            self.assertTrue(os.path.exists(nested_home))
+            self.assertIn("existing-svc", od.users)
 
     def test_try_read_fails_closed_on_non_56_errors(self):
         od = FakeOpenDirectory()
