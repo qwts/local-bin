@@ -298,7 +298,14 @@ grep -qx "CMD|run|base|--no-clipboard|--dir=work:${resolved_work}:ro|--disk=${re
     || fail "exec path args wrong: $(cat "$TART_LOG")"
 
 # 9. run refuses sensitive dotdirs (case-insensitive) and symlinks
-for bad_dot in .ssh .SSH .aws .AWS .gnupg .config .claude .bash_history .sneaky .. .foo/bar; do
+# AI harness dotfolders are explicitly allowed via --dot
+for good_dot in .claude .codex .cursor .gemini; do
+    mkdir -p "$FAKE_HOME/$good_dot"
+    out="$(run_th run --no-config --no-work --dot "$good_dot" --dry-run)" || fail "run rejected harness dotdir: $good_dot"
+    grep -qF -- "--dir=dot_${good_dot}:" <<<"$out" || fail "run missing mount for harness dotdir: $good_dot"
+done
+
+for bad_dot in .ssh .SSH .aws .AWS .gnupg .config .bash_history .sneaky .. .foo/bar; do
     set +e
     run_th run --no-config --no-work --dot "$bad_dot" --dry-run >/dev/null 2>&1
     rc=$?

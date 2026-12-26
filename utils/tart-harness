@@ -174,7 +174,7 @@ is_sensitive_dotdir() {
         .ssh|.gnupg|.aws|.azure|.oci|.kube|.docker|.config|.local|.cache|\
         .trash|.password-store|.pgpass|.vault-token|.gitconfig|.git-credentials|\
         .netrc|.npmrc|.pypirc|.lesshst|.bash_profile|.zshrc|.zshenv|.zprofile|\
-        .profile|.claude|.codex|.cursor|.gemini|.gh|.orbstack|.tart|.*_history)
+        .profile|.gh|.orbstack|.tart|.*_history)
             return 0
             ;;
         *)
