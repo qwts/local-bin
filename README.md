@@ -126,6 +126,7 @@ Default model is `gemma-4-e4b`. Override with `--model <name>`.
 | Script | Description |
 |---|---|
 | `epoch-to-iso` | Convert a Unix epoch timestamp to ISO 8601 (UTC). Use `-d`/`--day` to print the weekday name instead. |
+| `macos-service-account` | Add, modify, remove, list, or inspect macOS local service accounts via OpenDirectory (`dscl` / `dseditgroup`). Auto-allocates service UIDs/GIDs (400–499), sets `IsHidden=1` and `/usr/bin/false` by default, supports `--dry-run` and `--json`, and guards against removing system or standard login accounts. |
 | `tart-harness` | Manage a persistent or ephemeral, hardened macOS Tart VM for untrusted AI harnesses (`init`, `run`, `disk-create`, `config-init`, `guest-snippet`, `audit-host-daemons`). Uses `--net-softnet` and `--no-audio` by default (clipboard sharing enabled by default; pass `--no-clipboard` to disable), repeatable `--disk <path[:ro]>` swappable disk images, selective host dotfolder mounts, and refuses sensitive dotdirs (`.ssh`, `.aws`, `.config`, etc.) or mounting `/` / `$HOME` as `work`. |
 
 ---
